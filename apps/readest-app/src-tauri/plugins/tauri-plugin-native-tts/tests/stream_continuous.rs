@@ -187,9 +187,21 @@ impl Stats {
 /// moment it ran empty. The producer starts when consumption does (the old
 /// behavior), so this measures cold-start boundaries.
 fn read_paragraph(engine: &PocketEngine, text: &str, stats: &mut Stats) {
+    read_paragraph_voice(engine, text, "zerocool", stats);
+}
+
+/// Like [`read_paragraph`], with an explicit voice key: the second offered
+/// voice must read continuously through the same streaming path, with no
+/// state leaking from the first voice's runs.
+fn read_paragraph_voice(
+    engine: &PocketEngine,
+    text: &str,
+    voice_key: &str,
+    stats: &mut Stats,
+) {
     let started = Instant::now();
     let stream = engine
-        .synthesize_stream(text, "zerocool")
+        .synthesize_stream(text, voice_key)
         .expect("stream start failed");
     let buffer = consume_realtime(&stream, stats);
     let para_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -355,5 +367,26 @@ fn continuous_reading_across_chapters() {
         "consumed {:.3}s != generated {:.3}s",
         ahead_stats.total_consumed_sec,
         ahead_stats.total_generated_sec
+    );
+
+    // Both offered voices read continuously: the second voice must produce
+    // sane audio through the same streaming path, with its own per-run state
+    // (no leakage from the first voice's runs).
+    let mut chujus = Stats::new();
+    for text in &paragraphs[..2] {
+        read_paragraph_voice(&engine, text, "chujus", &mut chujus);
+    }
+    println!("---- both voices: chujus continuous ----");
+    chujus.report();
+    assert!(
+        chujus.fragments >= 4,
+        "expected several fragments for the second voice, got {}",
+        chujus.fragments
+    );
+    assert!(
+        (chujus.total_consumed_sec - chujus.total_generated_sec).abs() < 0.01,
+        "chujus consumed {:.3}s != generated {:.3}s",
+        chujus.total_consumed_sec,
+        chujus.total_generated_sec
     );
 }
