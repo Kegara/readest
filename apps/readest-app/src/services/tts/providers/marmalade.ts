@@ -238,7 +238,7 @@ export class MarmaladeSpeechProvider implements SpeechProvider {
     //    somebody else may still play it.
     const isOrigin = run.originSignal === signal;
     const onAbort = () => {
-      const index = run!.waiters.findIndex((w) => w === waiter);
+      const index = run!.waiters.indexOf(waiter);
       if (index >= 0) run!.waiters.splice(index, 1);
       rejectWaiter(new DOMException('Aborted', 'AbortError'));
       if (isOrigin && run!.streamId !== null) {
