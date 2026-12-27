@@ -27,6 +27,7 @@ const COMMANDS: &[&str] = &[
     "marmalade_list_voices",
     "marmalade_speak",
     "marmalade_speak_stream",
+    "marmalade_cancel_stream",
     "marmalade_cancel",
 ];
 

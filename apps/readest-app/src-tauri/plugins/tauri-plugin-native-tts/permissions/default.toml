@@ -29,5 +29,6 @@ permissions = [
   "allow-marmalade-list-voices",
   "allow-marmalade-speak",
   "allow-marmalade-speak-stream",
+  "allow-marmalade-cancel-stream",
   "allow-marmalade-cancel",
 ]

@@ -124,12 +124,19 @@ pub enum StreamMessage {
 }
 
 /// Response for `marmalade_speak_stream`: the run has started; its chunks
-/// and ending arrive over the channel.
+/// and ending arrive over the channel. `streamId` identifies THIS run for
+/// `marmalade_cancel_stream`, so an aborted paragraph cancels its own audio
+/// and never another's.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarmaladeSpeakStreamResponse {
     pub started: bool,
+    pub stream_id: u64,
 }
+
+/// Next streaming run id. Monotonic for the process lifetime, so an old id
+/// can never name a new run.
+static NEXT_STREAM_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Synthesize text with a Marmalade voice, streaming each ready mini-chunk
 /// to the frontend through `on_chunk` the moment it completes instead of
@@ -139,9 +146,9 @@ pub struct MarmaladeSpeakStreamResponse {
 ///
 /// The command resolves as soon as the stream is STARTED (the engine worker
 /// takes it from there); every chunk and the final outcome travel over the
-/// channel. Cancellation uses the same published flag as the blocking path:
-/// `marmalade_cancel` stops generation between frames and chunks, and the
-/// stream reports what already arrived before ending.
+/// channel. Cancellation is per-run: `marmalade_cancel_stream` stops exactly
+/// this stream at its next checkpoint, leaving other runs (a preload warming
+/// the next paragraph) untouched.
 #[command]
 pub(crate) async fn marmalade_speak_stream(
     payload: MarmaladeSpeakRequest,
@@ -176,11 +183,15 @@ pub(crate) async fn marmalade_speak_stream(
     // their mutexes, so a preload can overlap playback without two runs ever
     // driving one session. The registry mutex is taken only to resolve the
     // engine — never held during synthesis — and the run's own cancel token
-    // is tracked so superseded runs stop individually.
+    // is tracked under a fresh id so superseded runs stop individually.
+    let stream_id = NEXT_STREAM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let stream = {
         let reg = registry().lock().map_err(|e| crate::Error::NativeTTSError(e.to_string()))?;
-        reg.synthesize_stream(&text, &voice_key)
-            .map_err(crate::Error::NativeTTSError)?
+        let stream = reg
+            .synthesize_stream(&text, &voice_key)
+            .map_err(crate::Error::NativeTTSError)?;
+        super::register_stream(stream_id, stream.cancel_token());
+        stream
     };
 
     // Pump the engine's events onto the IPC channel from this thread. The
@@ -232,14 +243,29 @@ pub(crate) async fn marmalade_speak_stream(
         })
         .map_err(|e| crate::Error::NativeTTSError(format!("stream pump: {e}")))?;
 
-    Ok(MarmaladeSpeakStreamResponse { started: true })
+    Ok(MarmaladeSpeakStreamResponse {
+        started: true,
+        stream_id,
+    })
+}
+
+/// Cancel ONE streaming run by its id: the paragraph or preload that owns it
+/// stops at its next checkpoint (between AR frames / chunks), and every other
+/// run keeps generating. This is what a paragraph handover must use — the old
+/// global cancel killed the audio being played AND the preload warming the
+/// next paragraph, which is exactly the boundary silence this pipeline exists
+/// to remove. Unknown or already-finished ids are no-ops.
+#[command]
+pub(crate) async fn marmalade_cancel_stream(stream_id: u64) -> Result<()> {
+    super::cancel_stream(stream_id)
 }
 
 /// Cancel any in-flight Marmalade synthesis: every live streaming run stops
 /// at its next checkpoint (between AR frames / chunks), and the engine's
 /// global stop flag is set so nothing started afterwards survives an engine
 /// swap. No lock held by synthesis is taken, so cancelling stays immediate —
-/// it never waits for a running run to finish.
+/// it never waits for a running run to finish. Reserved for stop/shutdown/
+/// engine-swap; a single aborted request uses `marmalade_cancel_stream`.
 #[command]
 pub(crate) async fn marmalade_cancel() -> Result<()> {
     super::cancel_all_runs();

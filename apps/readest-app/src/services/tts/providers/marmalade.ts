@@ -170,8 +170,20 @@ export class MarmaladeSpeechProvider implements SpeechProvider {
     // formatting etc.), then the engine does its own preprocessing on top.
     const text = getSpokenText(req.text, lang)?.text ?? req.text;
     if (!text.trim()) return { audio: new ArrayBuffer(0), boundaries: [] };
+    // This call's own stream id, filled in once the streaming command starts
+    // the run. The abort handler cancels ONLY this run: a paragraph handover
+    // aborts the previous utterance's signal while the next paragraph's
+    // lookahead/preload streams are already live — a global cancel there
+    // would kill exactly the audio the boundary exists to keep warm.
+    let streamId: number | null = null;
     const onAbort = () => {
-      void invoke('plugin:native-tts|marmalade_cancel').catch(() => {});
+      if (streamId !== null) {
+        void invoke('plugin:native-tts|marmalade_cancel_stream', { streamId }).catch(() => {});
+      } else {
+        // Nothing started yet (or the blocking path): no per-run target
+        // exists, so fall back to the global cancel.
+        void invoke('plugin:native-tts|marmalade_cancel').catch(() => {});
+      }
     };
     signal.addEventListener('abort', onAbort, { once: true });
     try {
@@ -181,7 +193,9 @@ export class MarmaladeSpeechProvider implements SpeechProvider {
       // forwarding the pieces as they land. Without `onChunk` the blocking
       // command is used, exactly as before.
       if (options?.onChunk) {
-        return await this.#synthesizeStreaming(text, lang, req.voice, options, signal);
+        return await this.#synthesizeStreaming(text, lang, req.voice, options, signal, (id) => {
+          streamId = id;
+        });
       }
       const result = await invoke<MarmaladeSpeakResponse>('plugin:native-tts|marmalade_speak', {
         payload: { text, language: lang, voice: req.voice },
@@ -203,13 +217,16 @@ export class MarmaladeSpeechProvider implements SpeechProvider {
   // partial piece to `options.onChunk` as it lands, and resolve with the WAV
   // of everything received. Chunks carry their index so a duplicate or a gap
   // is detected instead of silently corrupting the audio; the run ends with
-  // `done` (total seconds measured by the engine) or `failed`.
+  // `done` (total seconds measured by the engine) or `failed`. `onStreamId`
+  // receives the run's id as soon as the command resolves, so an abort can
+  // cancel THIS stream and no other.
   async #synthesizeStreaming(
     text: string,
     lang: string,
     voice: string,
     options: PrefetchOptions,
     signal: AbortSignal,
+    onStreamId: (id: number) => void,
   ): Promise<SpeechSynthesisResult> {
     const pieces: Uint8Array[] = [];
     let sampleRate = 24_000;
@@ -240,10 +257,17 @@ export class MarmaladeSpeechProvider implements SpeechProvider {
         settle?.resolve();
       }
     });
-    void invoke('plugin:native-tts|marmalade_speak_stream', {
-      payload: { text, language: lang, voice },
-      onChunk: channel,
-    }).catch((err) => settle?.reject(err instanceof Error ? err : new Error(String(err))));
+    const started = invoke<{ started: boolean; streamId: number }>(
+      'plugin:native-tts|marmalade_speak_stream',
+      {
+        payload: { text, language: lang, voice },
+        onChunk: channel,
+      },
+    );
+    started.then((response) => onStreamId(response.streamId)).catch(() => {});
+    void started.catch((err) =>
+      settle?.reject(err instanceof Error ? err : new Error(String(err))),
+    );
     await promise;
     if (signal.aborted) throw new Error('aborted');
     let total = 0;

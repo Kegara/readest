@@ -89,11 +89,56 @@ fn live_tokens() -> &'static Mutex<Vec<Arc<std::sync::atomic::AtomicBool>>> {
 /// delivery across boundaries, bounded so unheard generation stays sane.
 const MAX_LIVE_TOKENS: usize = 3;
 
+/// Streaming run id → its cancellation token. Lets the frontend cancel ONE
+/// run (an aborted paragraph) without touching another (the preload warming
+/// the next paragraph). Ids are monotonic per process, so an old id can never
+/// name a new run; finished runs are dropped when the list is pruned.
+fn stream_ids() -> &'static Mutex<std::collections::HashMap<u64, Arc<std::sync::atomic::AtomicBool>>> {
+    static IDS: OnceLock<Mutex<std::collections::HashMap<u64, Arc<std::sync::atomic::AtomicBool>>>> =
+        OnceLock::new();
+    IDS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Record a live run's id and token. Called right after the stream starts;
+/// the pump thread cancels the run through its own token when the frontend
+/// goes away, and `cancel_stream` here covers explicit per-run cancels.
+pub fn register_stream(id: u64, token: Arc<std::sync::atomic::AtomicBool>) {
+    if let Ok(mut ids) = stream_ids().lock() {
+        ids.insert(id, token);
+        // Keep the map bounded the same way the token list is: an unbounded
+        // map of dead ids would grow for the life of the process.
+        if ids.len() > MAX_LIVE_TOKENS * 8 {
+            let oldest: Vec<u64> = ids.keys().take(ids.len() - MAX_LIVE_TOKENS * 4).copied().collect();
+            for id in oldest {
+                ids.remove(&id);
+            }
+        }
+    }
+}
+
+/// Cancel ONE streaming run by id. Unknown or already-finished ids are no-ops.
+pub fn cancel_stream(id: u64) -> Result<(), crate::Error> {
+    let token = stream_ids()
+        .lock()
+        .ok()
+        .and_then(|mut ids| ids.remove(&id))
+        .ok_or_else(|| {
+            crate::Error::NativeTTSError(format!("no live stream with id {id}"))
+        })?;
+    token.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
 /// Cancel every live run and forget them: stop, seek, voice change, engine
 /// swap. Takes no locks held by synthesis, so it stays immediate.
 pub fn cancel_all_runs() {
     if let Ok(mut tokens) = live_tokens().lock() {
         for token in tokens.drain(..) {
+            token.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    if let Ok(mut ids) = stream_ids().lock() {
+        for (_, token) in ids.drain() {
             token.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
