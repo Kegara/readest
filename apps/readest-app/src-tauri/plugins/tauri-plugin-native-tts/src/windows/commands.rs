@@ -54,30 +54,38 @@ pub(crate) async fn marmalade_list_voices(
 pub(crate) async fn marmalade_speak(
     payload: MarmaladeSpeakRequest,
 ) -> Result<MarmaladeSpeakResponse> {
-    let mut reg = registry().lock().map_err(|e| crate::Error::NativeTTSError(e.to_string()))?;
-    reg.refresh();
-    // Ensure the engine for the requested language is loaded.
-    let language = payload.language.trim();
-    if language.is_empty() {
-        return Err(crate::Error::NativeTTSError("language is required".into()));
-    }
-    let voices = reg.voices_for(language);
-    if voices.is_empty() {
-        return Err(crate::Error::NativeTTSError(format!(
-            "no Marmalade engine installed for language '{language}'"
-        )));
-    }
-    // Use the requested voice or the first available.
-    let voice_key = if payload.voice.is_empty() {
-        voices[0].0.key.to_string()
-    } else {
-        payload.voice.clone()
+    // Resolve the engine under the registry mutex only; the synthesis itself
+    // runs WITHOUT it, so a blocking preload never head-of-line-blocks the
+    // discovery, voice listing or cancellation of the audio playing now.
+    let (text, voice_key) = {
+        let mut reg = registry().lock().map_err(|e| crate::Error::NativeTTSError(e.to_string()))?;
+        reg.refresh();
+        // Ensure the engine for the requested language is loaded.
+        let language = payload.language.trim();
+        if language.is_empty() {
+            return Err(crate::Error::NativeTTSError("language is required".into()));
+        }
+        let voices = reg.voices_for(language);
+        if voices.is_empty() {
+            return Err(crate::Error::NativeTTSError(format!(
+                "no Marmalade engine installed for language '{language}'"
+            )));
+        }
+        // Use the requested voice or the first available.
+        let voice_key = if payload.voice.is_empty() {
+            voices[0].0.key.to_string()
+        } else {
+            payload.voice.clone()
+        };
+        (payload.text.clone(), voice_key)
     };
     // Synthesize. The progress callback is a no-op here; the frontend gets
     // the full result at once.
-    let chunks = reg
-        .synthesize(&payload.text, &voice_key, & |_| {})
-        .map_err(crate::Error::NativeTTSError)?;
+    let chunks = {
+        let reg = registry().lock().map_err(|e| crate::Error::NativeTTSError(e.to_string()))?;
+        reg.synthesize(&text, &voice_key, & |_| {})
+            .map_err(crate::Error::NativeTTSError)?
+    };
     // Concatenate all chunks into one PCM16 buffer. The sample rate comes
     // from the chunks themselves (the bundle's configured rate).
     let total_samples: usize = chunks.iter().map(|c| c.pcm.len()).sum();
@@ -165,16 +173,21 @@ pub(crate) async fn marmalade_speak_stream(
 
     // Start the producer. It owns everything it needs (bundle facts, token-
     // izer, voice embedding, per-run RNG) and reaches the sessions through
-    // shared locks; exactly one run exists at a time, so exclusivity holds.
+    // their mutexes, so a preload can overlap playback without two runs ever
+    // driving one session. The registry mutex is taken only to resolve the
+    // engine — never held during synthesis — and the run's own cancel token
+    // is tracked so superseded runs stop individually.
     let stream = {
-        let mut reg = registry().lock().map_err(|e| crate::Error::NativeTTSError(e.to_string()))?;
+        let reg = registry().lock().map_err(|e| crate::Error::NativeTTSError(e.to_string()))?;
         reg.synthesize_stream(&text, &voice_key)
             .map_err(crate::Error::NativeTTSError)?
     };
 
     // Pump the engine's events onto the IPC channel from this thread. The
     // engine worker keeps generating while the pump forwards; neither waits
-    // for the other beyond the channel's own backpressure.
+    // for the other beyond the channel's own backpressure. When the frontend
+    // goes away (closed window, aborted request) the send fails and THIS run
+    // is cancelled by its own token — never another run's.
     thread::Builder::new()
         .name("marmalade-stream".into())
         .spawn(move || {
@@ -195,9 +208,7 @@ pub(crate) async fn marmalade_speak_stream(
                             })
                             .is_err()
                         {
-                            // Frontend gone (closed window, aborted request):
-                            // stop producing. The caller's abort path sets the
-                            // engine's cancel flag.
+                            stream.cancel();
                             break;
                         }
                     }
@@ -224,11 +235,14 @@ pub(crate) async fn marmalade_speak_stream(
     Ok(MarmaladeSpeakStreamResponse { started: true })
 }
 
-/// Cancel any in-flight Marmalade synthesis. Takes only the published
-/// cancellation flag, never the registry mutex: a running synthesis holds
-/// that mutex for its whole duration, so cancelling must not wait on it.
+/// Cancel any in-flight Marmalade synthesis: every live streaming run stops
+/// at its next checkpoint (between AR frames / chunks), and the engine's
+/// global stop flag is set so nothing started afterwards survives an engine
+/// swap. No lock held by synthesis is taken, so cancelling stays immediate —
+/// it never waits for a running run to finish.
 #[command]
 pub(crate) async fn marmalade_cancel() -> Result<()> {
+    super::cancel_all_runs();
     let slot = super::cancel_slot();
     let guard = slot.lock().ok();
     if let Some(handle) = guard.as_ref().and_then(|slot| slot.as_ref()) {

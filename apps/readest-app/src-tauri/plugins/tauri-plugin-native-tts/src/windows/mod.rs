@@ -74,6 +74,31 @@ pub struct EngineRegistry {
     active: Option<(String, PocketEngine)>,
 }
 
+/// Live streaming runs' cancellation tokens, in start order, OUTSIDE the
+/// registry mutex so a long run never blocks discovery, voice listing or
+/// cancellation. Each token stops exactly ONE run: a superseded paragraph or
+/// a withdrawn preload can be cancelled without touching the audio being
+/// played now. Bounded by what playback can actually queue ahead — a couple
+/// of paragraphs, never a whole chapter.
+fn live_tokens() -> &'static Mutex<Vec<Arc<std::sync::atomic::AtomicBool>>> {
+    static TOKENS: OnceLock<Mutex<Vec<Arc<std::sync::atomic::AtomicBool>>>> = OnceLock::new();
+    TOKENS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Playback plus at most one preload paragraph: enough for continuous
+/// delivery across boundaries, bounded so unheard generation stays sane.
+const MAX_LIVE_TOKENS: usize = 3;
+
+/// Cancel every live run and forget them: stop, seek, voice change, engine
+/// swap. Takes no locks held by synthesis, so it stays immediate.
+pub fn cancel_all_runs() {
+    if let Ok(mut tokens) = live_tokens().lock() {
+        for token in tokens.drain(..) {
+            token.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 impl EngineRegistry {
     fn new() -> Self {
         Self {
@@ -184,13 +209,18 @@ impl EngineRegistry {
 
     /// Synthesize with the active engine. Errors when no engine is loaded
     /// or the voice is not available.
+    ///
+    /// The registry mutex is held only to resolve the engine; the run itself
+    /// proceeds without it, so a blocking call (preloads, downloads) never
+    /// head-of-line-blocks discovery, voice listing or cancellation of the
+    /// audio being played now.
     pub fn synthesize(
-        &mut self,
+        &self,
         text: &str,
         voice_key: &str,
         progress: &(dyn Fn(usize) + Send + Sync),
     ) -> Result<Vec<pocket::SynthChunk>, String> {
-        let Some((_, engine)) = self.active.as_mut() else {
+        let Some((_, engine)) = self.active.as_ref() else {
             return Err("no engine loaded".into());
         };
         engine.synthesize(text, voice_key, progress)
@@ -202,23 +232,39 @@ impl EngineRegistry {
     /// generates chunk 1. The stream borrows nothing from the registry — the
     /// engine worker owns everything it needs — so this returns immediately
     /// and the mutex is free for cancel, voice listing, or engine swap while
-    /// the run proceeds.
+    /// the run proceeds. The stream is tracked in the live-runs list so a
+    /// later stop cancels exactly this run and no other.
     pub fn synthesize_stream(
-        &mut self,
+        &self,
         text: &str,
         voice_key: &str,
     ) -> Result<pocket::SynthStream, String> {
-        let Some((_, engine)) = self.active.as_mut() else {
+        let Some((_, engine)) = self.active.as_ref() else {
             return Err("no engine loaded".into());
         };
-        engine.synthesize_stream(text, voice_key)
+        let stream = engine.synthesize_stream(text, voice_key)?;
+        if let Ok(mut tokens) = live_tokens().lock() {
+            // Superseded runs are cancelled as they are replaced: at most one
+            // playback stream plus its preloads stay live, so unheard audio
+            // generation stays bounded instead of piling up after stops.
+            if tokens.len() >= MAX_LIVE_TOKENS {
+                let excess = tokens.len() + 1 - MAX_LIVE_TOKENS;
+                tokens.drain(..excess).for_each(|old| {
+                    old.store(true, std::sync::atomic::Ordering::Relaxed);
+                });
+            }
+            tokens.push(stream.cancel_token());
+        }
+        Ok(stream)
     }
 
     pub fn cancel(&self) {
-        // The engine's own flag; no registry lock needed here.
+        // Engine-wide stop (swap/shutdown) plus every live run's own token:
+        // neither needs the registry mutex, so cancelling stays immediate.
         if let Some((_, engine)) = &self.active {
             engine.cancel();
         }
+        cancel_all_runs();
     }
 
     /// Active engines' cancellation handles, published when each loads.

@@ -93,10 +93,16 @@ pub enum SynthEvent {
 }
 
 /// A running synthesis: receive events until `Done`. Dropping the stream
-/// leaves the worker to finish its queue and exit on its own; callers stop it
-/// promptly through the engine's cancel flag instead.
+/// detaches the worker — it finishes its queue and exits on its own — so
+/// cancellation goes through the run's own token ([`SynthStream::cancel`]),
+/// never a shared engine flag: a stale abort from a withdrawn preload must
+/// not kill the audio being played now.
 pub struct SynthStream {
     rx: Receiver<SynthEvent>,
+    /// This run's cancellation token, checked between AR frames and at every
+    /// chunk boundary. Each stream gets a fresh one, so cancelling an old or
+    /// superseded run cannot touch a newer one.
+    cancelled: Arc<AtomicBool>,
 }
 
 impl SynthStream {
@@ -115,6 +121,18 @@ impl SynthStream {
         timeout: std::time::Duration,
     ) -> Result<SynthEvent, mpsc::RecvTimeoutError> {
         self.rx.recv_timeout(timeout)
+    }
+
+    /// Cancel THIS run only. Delivered chunks stay valid; the run ends with
+    /// `StreamOutcome::Cancelled` at the next checkpoint.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    /// This run's cancellation token, for registries that track live runs so
+    /// a superseded one can be stopped without touching this stream's owner.
+    pub fn cancel_token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
     }
 }
 
@@ -138,12 +156,11 @@ struct ArCapture {
 /// The inference half of the engine, cloned out of it for one run.
 ///
 /// The bundle facts, tokenizer and voice embedding are owned (Arc/Vec); the
-/// four sessions are reached through shared mutex handles. Exactly ONE run
-/// exists at a time — the registry's synth slot holds a single stream and the
-/// blocking path drains its own before returning — so no two producers ever
-/// contend a session: the exclusivity `&mut self` used to give is preserved,
-/// now expressed across threads without borrowing the engine itself. That
-/// lets cancel, voice listing and engine swap proceed while a run plays.
+/// four sessions are reached through their shared mutexes, which ORT's own
+/// Run-safety requires: a session is never driven by two runs at once. That
+/// keeps the exclusivity `&mut self` used to give — expressed across threads
+/// now — so cancel, voice listing and engine swap proceed while a run plays,
+/// and a preload can warm the NEXT paragraph while the current one sounds.
 struct Worker {
     bundle: Arc<PocketBundle>,
     tokenizer: Arc<PocketTokenizer>,
@@ -159,12 +176,21 @@ struct Worker {
     rng: u32,
     dynamic_flow_cache: bool,
     engine_name: String,
-    /// The engine's cancellation flag, shared with every run: the AR loop
-    /// checks it between frames so a cancel stops generation promptly.
+    /// THIS run's cancellation token (fresh per stream): stopping one run —
+    /// a superseded paragraph, a withdrawn preload — never touches another.
     cancelled: Arc<AtomicBool>,
+    /// The engine-wide stop flag (engine swap, shutdown), checked alongside
+    /// the run token so a global cancel still reaches every live run.
+    stopped: Arc<AtomicBool>,
 }
 
 impl Worker {
+    /// This run should stop: its own token was set, or the engine is being
+    /// swapped out under it.
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed) || self.stopped.load(Ordering::Relaxed)
+    }
+
     /// Deterministic gaussian noise (xorshift32 + Box-Muller). Not crypto;
     /// fine for sampling noise. Owned by the run: the engine's shared counter
     /// only seeds it.
@@ -199,8 +225,10 @@ impl Worker {
             // Checked at every chunk boundary, exactly where the old blocking
             // loop checked it: a cancel between chunks ends the run without
             // starting the next one. Mid-chunk cancels surface through
-            // synthesize_chunk's own error (its AR loop checks the same flag).
-            if self.cancelled.load(Ordering::Relaxed) {
+            // synthesize_chunk's own error (its AR loop checks the same
+            // token). Only THIS run's token and the engine-wide stop flag
+            // count — another run's cancel never reaches here.
+            if self.is_cancelled() {
                 let _ = tx.send(SynthEvent::Done {
                     outcome: StreamOutcome::Cancelled,
                     total_seconds,
@@ -287,8 +315,9 @@ impl Worker {
         loop {
             // Cooperative cancellation, checked between AR frames exactly as
             // the pre-streaming engine did: a cancel stops the run promptly
-            // instead of finishing the chunk.
-            if self.cancelled.load(Ordering::Relaxed) {
+            // instead of finishing the chunk. Only this run's token and the
+            // engine-wide stop flag count.
+            if self.is_cancelled() {
                 return Err("cancelled".into());
             }
             match self.step_ar(&mut ar, noise_std)? {
@@ -876,17 +905,19 @@ impl PocketEngine {
         self.cancelled.store(true, Ordering::Relaxed);
     }
 
-    /// The engine's cancellation flag, for racing a cancel against a running
-    /// synth from another thread.
+    /// The engine-wide stop flag, for racing a global cancel against running
+    /// synths from another thread. Individual runs carry their own tokens
+    /// ([`SynthStream::cancel`]); this one only stops EVERYTHING (engine swap,
+    /// shutdown).
     pub fn cancel_handle(&self) -> Arc<AtomicBool> {
-        self.cancelled.clone()
+        Arc::clone(&self.cancelled)
     }
 
     /// Synthesize `text` with `voice_key` (a voice key like "zerocool").
     /// Returns one chunk per sentence-sized mini-chunk, in order. Blocks
     /// until done or cancelled; `progress` receives cumulative PCM bytes.
     pub fn synthesize(
-        &mut self,
+        &self,
         text: &str,
         voice_key: &str,
         progress: &(dyn Fn(usize) + Send + Sync),
@@ -924,22 +955,21 @@ impl PocketEngine {
     /// consumer, so playback can start on the first chunk while generation
     /// continues — no paragraph boundary waits on a full-text round trip.
     ///
-    /// Chunking and preprocessing happen here on the calling thread (cheap,
-    /// and they stay serialized behind the engine exactly as before); the
-    /// inference itself moves to a worker that owns everything it touches.
-    /// Exclusivity is preserved: only one stream may be live at a time (the
-    /// registry's synth slot enforces that), so the four ONNX sessions are
-    /// never driven concurrently. Cancellation remains cooperative — the flag
-    /// is checked between AR frames and at every chunk boundary — and a
-    /// cancelled run reports what already arrived via
+    /// Chunking and preprocessing happen here on the calling thread (cheap);
+    /// the inference itself moves to a worker that owns everything it touches.
+    /// Sessions are reached through their mutexes, so two runs never drive one
+    /// session at once even when a preload overlaps playback. Cancellation is
+    /// per-run: each stream carries a fresh token ([`SynthStream::cancel`]),
+    /// checked between AR frames and at every chunk boundary, so stopping a
+    /// superseded paragraph or a withdrawn preload cannot touch the audio
+    /// being played now. A cancelled run reports what already arrived via
     /// `StreamOutcome::Cancelled`.
     pub fn synthesize_stream(
-        &mut self,
+        &self,
         text: &str,
         voice_key: &str,
     ) -> Result<SynthStream, String> {
-        self.cancelled.store(false, Ordering::Relaxed);
-        let voice_embedding = self.voice_embedding(voice_key)?;
+        let token = Arc::new(AtomicBool::new(false));
         let prepared = preprocess::prepare_chunk(text, &self.bundle);
         if prepared.trim().is_empty() {
             // Nothing to say: an empty stream that still reports Done, so the
@@ -949,9 +979,13 @@ impl PocketEngine {
                 outcome: StreamOutcome::Complete,
                 total_seconds: 0.0,
             });
-            return Ok(SynthStream { rx });
+            return Ok(SynthStream {
+                rx,
+                cancelled: token,
+            });
         }
         let chunks = self.chunk_text(&prepared);
+        let voice_embedding = self.voice_embedding(voice_key)?;
         // Per-run RNG seed from the engine's advancing state: consecutive
         // requests never repeat identical noise draws. The worker owns the
         // bundle facts, tokenizer and voice embedding it needs; it reaches the
@@ -967,12 +1001,13 @@ impl PocketEngine {
             flow_lm_main: Arc::clone(&self.flow_lm_main),
             flow_lm_flow: Arc::clone(&self.flow_lm_flow),
             bos_before_voice: self.bos_before_voice.clone(),
-            voice_embedding: voice_embedding.clone(),
+            voice_embedding,
             voice_key: voice_key.to_string(),
             rng: seed,
             dynamic_flow_cache: self.dynamic_flow_cache,
             engine_name: self.engine_name.clone(),
-            cancelled: Arc::clone(&self.cancelled),
+            cancelled: Arc::clone(&token),
+            stopped: Arc::clone(&self.cancelled),
         });
         let sample_rate = self.sample_rate();
         let (tx, rx) = mpsc::channel();
@@ -1000,12 +1035,16 @@ impl PocketEngine {
                         dynamic_flow_cache: shared.dynamic_flow_cache,
                         engine_name: shared.engine_name.clone(),
                         cancelled: Arc::clone(&shared.cancelled),
+                        stopped: Arc::clone(&shared.stopped),
                     },
                 };
                 worker.run_chunks(tx, chunks, sample_rate);
             })
             .map_err(|e| format!("synth thread: {e}"))?;
-        Ok(SynthStream { rx })
+        Ok(SynthStream {
+            rx,
+            cancelled: token,
+        })
     }
 
 
