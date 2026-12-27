@@ -38,12 +38,6 @@ interface MarmaladeVoicesResponse {
   voices: { id: string; name: string; lang: string; gender?: 'male' | 'female' }[];
 }
 
-interface MarmaladeSpeakResponse {
-  // Little-endian PCM16 samples.
-  pcm: number[];
-  sampleRate: number;
-}
-
 // One event of a streaming synthesis run, as the Rust command sends them.
 type MarmaladeStreamEvent =
   | { type: 'chunk'; index: number; sampleRate: number; pcm: number[] }
@@ -61,6 +55,26 @@ const LANG_TAGS: Record<string, string> = {
   nl: 'nl-NL',
   en: 'en-US',
 };
+
+// One in-flight synthesis run shared by every caller asking for the same
+// spoken request: playback and the preload pass reach the same sentence
+// around the same time, and synthesizing it twice would double the engine
+// load exactly when the lookahead needs capacity most. `pieces` accumulate
+// as chunks land; `waiters` are settled once per run end. `streamId` is this
+// run's cancellation target — only the ORIGINATING call's abort may cancel
+// it, a joining call's abort just stops waiting (the owner keeps the audio).
+interface InflightRun {
+  key: string;
+  pieces: Uint8Array[];
+  sampleRate: number;
+  waiters: Array<{ resolve: () => void; reject: (err: Error) => void }>;
+  streamId: number | null;
+  originSignal: AbortSignal;
+  settled: boolean;
+}
+
+const inflightKey = (req: SpeechSynthesisRequest): string =>
+  JSON.stringify([req.lang, req.voice, req.pitch, req.text]);
 
 const pcmToWav = (pcm: Uint8Array, sampleRate: number): ArrayBuffer => {
   const dataSize = pcm.byteLength;
@@ -95,6 +109,15 @@ export class MarmaladeSpeechProvider implements SpeechProvider {
 
   #voices: TTSVoice[] | null = null;
   #loading: Promise<TTSVoice[]> | null = null;
+
+  // In-flight synthesis dedup, keyed by the exact spoken request. Playback
+  // and the preload pass routinely reach the SAME sentence around the same
+  // time (the paragraph being played vs the paragraph being warmed); without
+  // this the engine synthesizes it twice and the lookahead contends with
+  // playback for sessions instead of feeding it. One run serves every waiter;
+  // an aborted waiter stops waiting WITHOUT cancelling the shared run unless
+  // it originated it.
+  #inflight = new Map<string, InflightRun>();
 
   // Discover engines and their voices once, lazily: BufferedTTSClient.init()
   // calls getAllVoices() before init(), so the list must be fetchable from
@@ -170,40 +193,80 @@ export class MarmaladeSpeechProvider implements SpeechProvider {
     // formatting etc.), then the engine does its own preprocessing on top.
     const text = getSpokenText(req.text, lang)?.text ?? req.text;
     if (!text.trim()) return { audio: new ArrayBuffer(0), boundaries: [] };
-    // This call's own stream id, filled in once the streaming command starts
-    // the run. The abort handler cancels ONLY this run: a paragraph handover
-    // aborts the previous utterance's signal while the next paragraph's
-    // lookahead/preload streams are already live — a global cancel there
-    // would kill exactly the audio the boundary exists to keep warm.
-    let streamId: number | null = null;
+
+    // One run per spoken request, shared by every caller: playback and the
+    // preload pass reach the same sentence around the same time, and without
+    // this the engine would synthesize it twice — doubling load exactly when
+    // the lookahead needs capacity most. The ORIGINATOR streams (its
+    // onChunk sees every piece live); joiners receive the same pieces as
+    // they land and wait for the run to end. An aborted JOINER stops waiting
+    // without cancelling the shared run; only the originator's abort cancels
+    // the engine stream, and only that one stream.
+    const key = inflightKey(req);
+    let run = this.#inflight.get(key);
+    if (!run) {
+      run = {
+        key,
+        pieces: [],
+        sampleRate: 24_000,
+        waiters: [],
+        streamId: null,
+        originSignal: signal,
+        settled: false,
+      };
+      this.#inflight.set(key, run);
+      // The caller's onChunk takes (req, chunk); forward it bound to this run.
+      const notify = options?.onChunk;
+      void this.#startRun(run, text, lang, req.voice, signal, (chunk) => {
+        notify?.(req, chunk);
+      });
+    }
+
+    // This call's waiter entry; resolved once per run end. Its reject is what
+    // an abort uses to stop waiting without touching the shared run.
+    let rejectWaiter: (err: Error) => void = () => {};
+    const done = new Promise<void>((resolve, reject) => {
+      rejectWaiter = reject;
+      run!.waiters.push({ resolve, reject });
+    });
+    const waiter = run.waiters[run.waiters.length - 1]!;
+    // Abort semantics differ by role:
+    //  - the originator: cancel ITS stream (only its id), leaving every other
+    //    run untouched — a paragraph handover must not kill the preload that
+    //    warmed the next one;
+    //  - a joiner: stop waiting; the originator keeps the audio because
+    //    somebody else may still play it.
+    const isOrigin = run.originSignal === signal;
     const onAbort = () => {
-      if (streamId !== null) {
-        void invoke('plugin:native-tts|marmalade_cancel_stream', { streamId }).catch(() => {});
-      } else {
-        // Nothing started yet (or the blocking path): no per-run target
-        // exists, so fall back to the global cancel.
-        void invoke('plugin:native-tts|marmalade_cancel').catch(() => {});
+      const index = run!.waiters.findIndex((w) => w === waiter);
+      if (index >= 0) run!.waiters.splice(index, 1);
+      rejectWaiter(new DOMException('Aborted', 'AbortError'));
+      if (isOrigin && run!.streamId !== null) {
+        void invoke('plugin:native-tts|marmalade_cancel_stream', {
+          streamId: run!.streamId,
+        }).catch(() => {});
       }
     };
-    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     try {
-      // Streaming path when the caller asked for partial audio: the engine
-      // pushes each finished mini-chunk over a channel while it keeps
-      // generating, and this adapter accumulates them into one WAV while
-      // forwarding the pieces as they land. Without `onChunk` the blocking
-      // command is used, exactly as before.
-      if (options?.onChunk) {
-        return await this.#synthesizeStreaming(text, lang, req.voice, options, signal, (id) => {
-          streamId = id;
-        });
+      await done;
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      // The WAV is assembled from the pieces this run collected; each caller
+      // gets its OWN copy (decodeAudioData detaches its input).
+      let total = 0;
+      for (const piece of run.pieces) total += piece.byteLength;
+      const audio = new Uint8Array(total);
+      let offset = 0;
+      for (const piece of run.pieces) {
+        audio.set(piece, offset);
+        offset += piece.byteLength;
       }
-      const result = await invoke<MarmaladeSpeakResponse>('plugin:native-tts|marmalade_speak', {
-        payload: { text, language: lang, voice: req.voice },
-      });
-      if (signal.aborted) throw new Error('aborted');
-      const pcm = new Uint8Array(result.pcm);
       return {
-        audio: pcmToWav(pcm, result.sampleRate),
+        audio: pcmToWav(audio, run.sampleRate),
         // The engine reports no word timings; empty degrades highlighting to
         // the sentence level, which BufferedTTSClient supports.
         boundaries: [],
@@ -213,27 +276,26 @@ export class MarmaladeSpeechProvider implements SpeechProvider {
     }
   }
 
-  // Consume the streaming command: collect chunks in arrival order, hand each
-  // partial piece to `options.onChunk` as it lands, and resolve with the WAV
-  // of everything received. Chunks carry their index so a duplicate or a gap
-  // is detected instead of silently corrupting the audio; the run ends with
-  // `done` (total seconds measured by the engine) or `failed`. `onStreamId`
-  // receives the run's id as soon as the command resolves, so an abort can
-  // cancel THIS stream and no other.
-  async #synthesizeStreaming(
+  // Start one shared engine run for `run`: stream the command, accumulate
+  // every piece into the run (notifying the originator's callback as they
+  // land), and settle all waiters at the end. A failed start rejects every
+  // waiter; nothing is left in the map afterwards.
+  async #startRun(
+    run: InflightRun,
     text: string,
     lang: string,
     voice: string,
-    options: PrefetchOptions,
     signal: AbortSignal,
-    onStreamId: (id: number) => void,
-  ): Promise<SpeechSynthesisResult> {
-    const pieces: Uint8Array[] = [];
-    let sampleRate = 24_000;
+    onChunk: (chunk: Uint8Array) => void,
+  ): Promise<void> {
     let nextIndex = 0;
-    let settle: { resolve: () => void; reject: (err: Error) => void } | null = null;
-    const promise = new Promise<void>((resolve, reject) => {
-      settle = { resolve, reject };
+    let channelDone: (() => void) | null = null;
+    let channelFailed: ((err: Error) => void) | null = null;
+    const ended = new Promise<void>((resolve) => {
+      channelDone = resolve;
+    });
+    const failure = new Promise<never>((_, reject) => {
+      channelFailed = reject;
     });
     const channel = new Channel<MarmaladeStreamEvent>((event) => {
       if (event.type === 'chunk') {
@@ -245,16 +307,20 @@ export class MarmaladeSpeechProvider implements SpeechProvider {
           return;
         }
         nextIndex += 1;
-        sampleRate = event.sampleRate;
+        run.sampleRate = event.sampleRate;
         const bytes = new Uint8Array(event.pcm);
-        pieces.push(bytes);
-        options.onChunk?.({ lang, text, voice, pitch: 1 }, bytes);
+        run.pieces.push(bytes);
+        // The originator sees every piece as it lands, in arrival order;
+        // joiners receive the same pieces through their own result once the
+        // run ends (they have no live callback of their own).
+        onChunk?.(bytes);
       } else if (event.type === 'failed') {
-        settle?.reject(new Error(event.message));
+        channelFailed?.(new Error(event.message));
+        channelDone?.();
       } else {
-        // done: cancelled runs still resolve with whatever arrived (the
-        // consumer decides whether to play it); a clean end resolves fully.
-        settle?.resolve();
+        // done: cancelled runs still settle with whatever arrived (the
+        // consumer decides whether to play it); a clean end settles fully.
+        channelDone?.();
       }
     });
     const started = invoke<{ started: boolean; streamId: number }>(
@@ -264,21 +330,38 @@ export class MarmaladeSpeechProvider implements SpeechProvider {
         onChunk: channel,
       },
     );
-    started.then((response) => onStreamId(response.streamId)).catch(() => {});
-    void started.catch((err) =>
-      settle?.reject(err instanceof Error ? err : new Error(String(err))),
-    );
-    await promise;
-    if (signal.aborted) throw new Error('aborted');
-    let total = 0;
-    for (const piece of pieces) total += piece.byteLength;
-    const audio = new Uint8Array(total);
-    let offset = 0;
-    for (const piece of pieces) {
-      audio.set(piece, offset);
-      offset += piece.byteLength;
+    started.then((response) => {
+      run.streamId = response.streamId;
+      // The command started the run, but this call was already aborted: cancel
+      // the stream now so no engine time goes to audio nobody will play.
+      if (signal.aborted) {
+        void invoke('plugin:native-tts|marmalade_cancel_stream', {
+          streamId: response.streamId,
+        }).catch(() => {});
+      }
+    });
+    try {
+      await started;
+      await Promise.race([ended, failure]);
+    } catch (err) {
+      this.#settleRun(run, err instanceof Error ? err : new Error(String(err)));
+      return;
     }
-    return { audio: pcmToWav(audio, sampleRate), boundaries: [] };
+    this.#settleRun(run, null);
+  }
+
+  // End one run: drop it from the map and settle every waiter. `error` set:
+  // every waiter rejects (a retry will start fresh); null: every waiter
+  // resolves with whatever pieces arrived (cancelled runs included — the
+  // consumer decides whether to play them).
+  #settleRun(run: InflightRun, error: Error | null): void {
+    if (run.settled) return;
+    run.settled = true;
+    if (this.#inflight.get(run.key) === run) this.#inflight.delete(run.key);
+    for (const waiter of run.waiters.splice(0)) {
+      if (error) waiter.reject(error);
+      else waiter.resolve();
+    }
   }
 
   // The featured voice first: engine order already puts it first, so accept.

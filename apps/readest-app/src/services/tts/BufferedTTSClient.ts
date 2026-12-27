@@ -787,6 +787,17 @@ export class BufferedTTSClient implements TTSClient {
     return this.provider.id === 'marmalade-tts';
   }
 
+  // Public view of #streamingCapable: TTSController uses it to decide whether
+  // the paragraph warm-up (preloadSSML) may run BESIDE playback instead of
+  // ahead of it. Only a streaming engine's first audio arrives through the
+  // speak() iterator while synthesizing, so only that case is safe to skip
+  // the await for — its in-flight dedup makes warm-up and playback share one
+  // engine run. All other engines' first audible byte IS the awaited
+  // synthesis and their request order matters (role voices).
+  isStreamingProvider(): boolean {
+    return this.#streamingCapable();
+  }
+
   // Prepare ONE upcoming mark's audio while the current mark plays: synthesize
   // it with chunk callbacks, decode/trim/time-stretch each piece as it lands,
   // and hand the concatenated result to `take`. Failures settle the promise so

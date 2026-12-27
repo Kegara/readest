@@ -2877,7 +2877,21 @@ export class TTSController extends EventTarget {
           } else {
             this.dispatchSpeakMark(marks[0], true);
           }
-          await this.preloadSSML(ssml, signal);
+          // The current paragraph's warm-up used to be AWAITED here: synthesis
+          // completed before playback could start — the exact serialization
+          // that made every block wait ~15 s. Streaming engines (Marmalade)
+          // stream their first audio through the speak() iterator below while
+          // synthesizing, so the warm-up runs beside it instead of ahead of
+          // it; the provider's in-flight dedup makes both share ONE engine
+          // run. Other engines keep the awaited order: their first audible
+          // byte IS the awaited synthesis, and skipping the await would also
+          // reorder the requests role voices rely on.
+          const prewarm = this.preloadSSML(ssml, signal);
+          if (this.ttsClient instanceof BufferedTTSClient && this.ttsClient.isStreamingProvider()) {
+            void prewarm.catch(() => {});
+          } else {
+            await prewarm;
+          }
         }
         if (signal.aborted) return;
         // Paused while the utterance loaded: the engine had nothing to pause
