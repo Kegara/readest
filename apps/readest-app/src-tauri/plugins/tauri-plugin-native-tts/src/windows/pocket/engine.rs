@@ -969,6 +969,11 @@ impl PocketEngine {
         text: &str,
         voice_key: &str,
     ) -> Result<SynthStream, String> {
+        // A new run clears the engine-wide stop flag: it was set by a cancel
+        // or an engine swap, and the thing that set it is done with it. Per-
+        // run tokens are never shared, so clearing here cannot resurrect a
+        // cancelled paragraph — only future runs start fresh.
+        self.cancelled.store(false, Ordering::Relaxed);
         let token = Arc::new(AtomicBool::new(false));
         let prepared = preprocess::prepare_chunk(text, &self.bundle);
         if prepared.trim().is_empty() {
