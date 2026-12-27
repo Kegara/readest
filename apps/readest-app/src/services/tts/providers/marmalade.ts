@@ -4,14 +4,26 @@
 // concerns: wrapping PCM into a WAV container decodeAudioData accepts, voice
 // discovery per installed engine, and cancelling in-flight synthesis.
 //
+// Synthesis streams: the engine emits each finished mini-chunk over an IPC
+// channel while it keeps generating, so this adapter accumulates chunks into
+// one WAV as they land and hands the client partial audio through
+// `options.onChunk` as soon as the first pieces arrive. Playback no longer
+// waits for a whole paragraph's synthesis to finish before its first sample
+// can be scheduled.
+//
 // No word boundaries are emitted by the engine, so word highlighting degrades
 // to sentence highlighting — the documented behavior for boundary-less
 // providers.
 
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
 import type { TTSVoice } from '../types';
 import { getSpokenText } from '../spokenText';
-import { SpeechProvider, SpeechSynthesisRequest, SpeechSynthesisResult } from './types';
+import {
+  PrefetchOptions,
+  SpeechProvider,
+  SpeechSynthesisRequest,
+  SpeechSynthesisResult,
+} from './types';
 
 export const MARMALADE_TTS_ENGINE = 'marmalade-tts';
 
@@ -31,6 +43,12 @@ interface MarmaladeSpeakResponse {
   pcm: number[];
   sampleRate: number;
 }
+
+// One event of a streaming synthesis run, as the Rust command sends them.
+type MarmaladeStreamEvent =
+  | { type: 'chunk'; index: number; sampleRate: number; pcm: number[] }
+  | { type: 'done'; totalSeconds: number; cancelled: boolean }
+  | { type: 'failed'; message: string };
 
 // Languages the shipped catalogs cover; anything else has no installed
 // engine and is reported unavailable.
@@ -145,6 +163,7 @@ export class MarmaladeSpeechProvider implements SpeechProvider {
   async synthesize(
     req: SpeechSynthesisRequest,
     signal: AbortSignal,
+    options?: PrefetchOptions,
   ): Promise<SpeechSynthesisResult> {
     const lang = req.lang.split('-')[0]!;
     // Same spoken-text preparation every synthetic engine gets (number
@@ -156,6 +175,14 @@ export class MarmaladeSpeechProvider implements SpeechProvider {
     };
     signal.addEventListener('abort', onAbort, { once: true });
     try {
+      // Streaming path when the caller asked for partial audio: the engine
+      // pushes each finished mini-chunk over a channel while it keeps
+      // generating, and this adapter accumulates them into one WAV while
+      // forwarding the pieces as they land. Without `onChunk` the blocking
+      // command is used, exactly as before.
+      if (options?.onChunk) {
+        return await this.#synthesizeStreaming(text, lang, req.voice, options, signal);
+      }
       const result = await invoke<MarmaladeSpeakResponse>('plugin:native-tts|marmalade_speak', {
         payload: { text, language: lang, voice: req.voice },
       });
@@ -170,6 +197,64 @@ export class MarmaladeSpeechProvider implements SpeechProvider {
     } finally {
       signal.removeEventListener('abort', onAbort);
     }
+  }
+
+  // Consume the streaming command: collect chunks in arrival order, hand each
+  // partial piece to `options.onChunk` as it lands, and resolve with the WAV
+  // of everything received. Chunks carry their index so a duplicate or a gap
+  // is detected instead of silently corrupting the audio; the run ends with
+  // `done` (total seconds measured by the engine) or `failed`.
+  async #synthesizeStreaming(
+    text: string,
+    lang: string,
+    voice: string,
+    options: PrefetchOptions,
+    signal: AbortSignal,
+  ): Promise<SpeechSynthesisResult> {
+    const pieces: Uint8Array[] = [];
+    let sampleRate = 24_000;
+    let nextIndex = 0;
+    let settle: { resolve: () => void; reject: (err: Error) => void } | null = null;
+    const promise = new Promise<void>((resolve, reject) => {
+      settle = { resolve, reject };
+    });
+    const channel = new Channel<MarmaladeStreamEvent>((event) => {
+      if (event.type === 'chunk') {
+        // Order check: the channel itself preserves order, but an out-of-
+        // order or repeated index would mean duplicated/lost audio, so skip
+        // the piece rather than play corrupted speech.
+        if (event.index !== nextIndex) {
+          console.warn(`[marmalade] chunk ${event.index} out of order (expected ${nextIndex})`);
+          return;
+        }
+        nextIndex += 1;
+        sampleRate = event.sampleRate;
+        const bytes = new Uint8Array(event.pcm);
+        pieces.push(bytes);
+        options.onChunk?.({ lang, text, voice, pitch: 1 }, bytes);
+      } else if (event.type === 'failed') {
+        settle?.reject(new Error(event.message));
+      } else {
+        // done: cancelled runs still resolve with whatever arrived (the
+        // consumer decides whether to play it); a clean end resolves fully.
+        settle?.resolve();
+      }
+    });
+    void invoke('plugin:native-tts|marmalade_speak_stream', {
+      payload: { text, language: lang, voice },
+      onChunk: channel,
+    }).catch((err) => settle?.reject(err instanceof Error ? err : new Error(String(err))));
+    await promise;
+    if (signal.aborted) throw new Error('aborted');
+    let total = 0;
+    for (const piece of pieces) total += piece.byteLength;
+    const audio = new Uint8Array(total);
+    let offset = 0;
+    for (const piece of pieces) {
+      audio.set(piece, offset);
+      offset += piece.byteLength;
+    }
+    return { audio: pcmToWav(audio, sampleRate), boundaries: [] };
   }
 
   // The featured voice first: engine order already puts it first, so accept.

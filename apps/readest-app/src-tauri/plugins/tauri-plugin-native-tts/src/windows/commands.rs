@@ -98,7 +98,7 @@ pub(crate) async fn marmalade_speak(
 /// is free and makes duplicates/losses loud instead of subtle).
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase", tag = "type", content = "data")]
-enum StreamMessage {
+pub enum StreamMessage {
     Chunk {
         index: usize,
         sample_rate: u32,

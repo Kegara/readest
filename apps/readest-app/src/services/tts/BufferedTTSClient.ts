@@ -62,11 +62,59 @@ const PREFETCH_AHEAD_SEC = 180;
 const PRELOAD_AHEAD_SEC = 60;
 const MAX_PREPARED_CHUNKS = 8;
 
+// Adaptive lookahead for streaming providers (Marmalade TTS): the producer
+// keeps this many seconds of audio ready-but-unheard before playback asks for
+// it. The target is NOT a fixed cap — it adapts to how much synthesis time
+// each played second actually costs (measured as generation seconds per audio
+// second), growing when the margin shrinks and relaxing when generation runs
+// far ahead, within sane memory/generation bounds. Bounds in playable seconds:
+// the floor guarantees at least one mini-chunk of slack; the ceiling keeps
+// unheard audio from piling up after a stop or seek.
+const STREAM_BUFFER_TARGET_SEC = 4;
+const STREAM_BUFFER_FLOOR_SEC = 1.5;
+const STREAM_BUFFER_CEILING_SEC = 20;
+
 interface PreparedChunk {
   buffer: TTSAudioBuffer;
   trimStartSec: number;
   trimmedDurationSec: number;
 }
+
+// One upcoming mark being synthesized AND prepared ahead of playback (Marmalade
+// streaming): `settled` resolves when every piece has been decoded/trimmed,
+// `take` concatenates the pieces into the single chunk the main loop schedules.
+// Rejections settle here so the main loop can fall back to synthesizing the
+// mark itself with its own retry/skip/stop budgets.
+interface PreparedMark {
+  settled: Promise<void>;
+  take(): Promise<PreparedChunk>;
+}
+
+// Wrap streamed PCM16 bytes (little-endian mono at the engine's rate) in the
+// WAV container decodeAudioData accepts. The provider already delivers raw
+// sample bytes per chunk; this is the same shape the blocking path's WAV used.
+const pcmBytesToWav = (pcm: Uint8Array): ArrayBuffer => {
+  const dataSize = pcm.byteLength;
+  const buffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buffer);
+  const ascii = (at: number, text: string) =>
+    [...text].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
+  ascii(0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  ascii(8, 'WAVE');
+  ascii(12, 'fmt ');
+  view.setUint32(16, 16, true); // fmt chunk size
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, 24000, true); // sample rate (the engine's fixed rate)
+  view.setUint32(28, 48000, true); // byte rate
+  view.setUint16(32, 2, true); // block align
+  view.setUint16(34, 16, true); // bits per sample
+  ascii(36, 'data');
+  view.setUint32(40, dataSize, true);
+  new Uint8Array(buffer, 44).set(pcm);
+  return buffer;
+};
 
 interface ChunkMeta {
   mark: TTSMark;
@@ -139,6 +187,13 @@ export class BufferedTTSClient implements TTSClient {
   #preparedChunks = new Map<string, Promise<PreparedChunk>>();
   // The prepared key of the playing paragraph's first sentence: no longer ahead.
   #playingParagraphKey: string | null = null;
+  // Adaptive lookahead state for streaming providers (Marmalade): synthesis
+  // runs one mark ahead of playback, measured in PLAYABLE SECONDS of audio
+  // ready but unheard. #bufferSecs grows as chunks are synthesized and drains
+  // as they play; the target adapts to how fast generation outpaces playback,
+  // so a fast machine holds less and a slow one more without stalling.
+  #bufferSecs = 0;
+  #bufferTargetSec = STREAM_BUFFER_TARGET_SEC;
 
   constructor(
     provider: SpeechProvider,
@@ -168,12 +223,18 @@ export class BufferedTTSClient implements TTSClient {
   // times before giving up so a single transient failure doesn't stall
   // playback. SpeechSynthesisPermanentError is permanent for a given
   // sentence, so it rethrows immediately for the caller's skip path.
+  //
+  // `onChunk` forwards streaming providers' partial audio (Marmalade) as it
+  // lands: the client schedules each piece while synthesis continues, which
+  // is what hides generation behind playback instead of stacking it in the
+  // paragraph pause. Providers without streaming ignore it.
   #synthesizeWithRetry = async (
     lang: string,
     text: string,
     voiceId: string,
     signal: AbortSignal,
     maxAttempts = 3,
+    onChunk?: (chunk: Uint8Array) => void,
   ): Promise<{ data: ArrayBuffer; boundaries: TTSWordBoundary[] } | undefined> => {
     let lastError: unknown;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -184,6 +245,7 @@ export class BufferedTTSClient implements TTSClient {
         const { audio, boundaries } = await this.provider.synthesize(
           { lang, text, voice: voiceId, pitch: this.#pitch },
           signal,
+          onChunk ? { onChunk: (_req, chunk) => onChunk(chunk) } : undefined,
         );
         return { data: audio, boundaries };
       } catch (err) {
@@ -495,6 +557,14 @@ export class BufferedTTSClient implements TTSClient {
   // Detached scheduler: fetches, prepares, and schedules chunks ahead of the
   // playhead under the player's backpressure. Never throws; failures surface
   // through the event queue.
+  //
+  // Streaming providers (Marmalade) get an adaptive lookahead: synthesis AND
+  // preparation of mark N+1 run while mark N plays, so when the loop reaches
+  // N+1 its audio is already decoded and ready to schedule — the paragraph
+  // boundary no longer waits on generation. Scheduling itself stays strictly
+  // in mark order (one consumer), and the buffer target adapts to the measured
+  // drain so generation stays ahead without piling up unheard audio. The
+  // buffer is measured in seconds of playable audio, never words or chars.
   async #runScheduler(
     marks: TTSMark[],
     signal: AbortSignal,
@@ -505,6 +575,13 @@ export class BufferedTTSClient implements TTSClient {
     const rate = this.#rate;
     try {
       await this.#noteParts(marks);
+      // Streaming mode: one mark runs ahead of playback whenever the provider
+      // supports partial delivery. `ahead` holds the running prepare-ahead of
+      // the NEXT mark: its pieces are decoded and trimmed as they land, ready
+      // for the moment the loop reaches that mark.
+      const streaming = this.#streamingCapable();
+      let ahead: PreparedMark | null = null;
+      let aheadIndex = -1;
       for (const [index, mark] of marks.entries()) {
         if (signal.aborted || this.#activeGeneration !== generation) return;
         await this.#prefetchAhead(marks, index, signal);
@@ -522,6 +599,15 @@ export class BufferedTTSClient implements TTSClient {
           pitch: this.#pitch,
         };
         if (index === 0) this.#playingParagraphKey = this.#preparedKey(req, rate);
+
+        // Kick off the NEXT mark's synthesis+preparation now, while this mark
+        // plays: the producer runs ahead of the consumer by one mark, and the
+        // buffer target grows when the measured margin shrinks (#2 below).
+        if (streaming && index + 1 < marks.length && (!ahead || aheadIndex < index)) {
+          aheadIndex = index + 1;
+          ahead = this.#prepareAheadMark(marks[index + 1]!, signal, generation);
+        }
+
         let audio: { data: ArrayBuffer; boundaries: TTSWordBoundary[] } | undefined;
         try {
           audio = await this.#synthesizeWithRetry(mark.language, mark.text, voiceId, signal);
@@ -569,7 +655,7 @@ export class BufferedTTSClient implements TTSClient {
           // 0 by construction.
           const ready = await this.#player.waitUntilReady(generation);
           if (!ready || signal.aborted) return;
-          const index = chunkMeta.length;
+          const chunkIndex = chunkMeta.length;
           const meta: ChunkMeta = {
             mark,
             boundaries: audio.boundaries,
@@ -581,9 +667,14 @@ export class BufferedTTSClient implements TTSClient {
           // the native side starts the item.
           chunkMeta.push(meta);
           try {
-            const durationSec = await this.#player.scheduleRawChunk(generation, index, audio.data, {
-              gapSec: gapAfterSentence(this.#sentenceGapSec, mark.text),
-            });
+            const durationSec = await this.#player.scheduleRawChunk(
+              generation,
+              chunkIndex,
+              audio.data,
+              {
+                gapSec: gapAfterSentence(this.#sentenceGapSec, mark.text),
+              },
+            );
             meta.trimmedDurationSec = durationSec;
             this.#recordDurations(voiceId, mark.text, audio.boundaries, durationSec);
           } catch (error) {
@@ -595,14 +686,23 @@ export class BufferedTTSClient implements TTSClient {
 
         const webPlayer = this.#player;
         let prepared: PreparedChunk;
-        try {
-          const ahead = index === 0 ? this.#takePrepared(req, rate) : null;
-          prepared = await (ahead ?? this.#prepareChunkBuffer(webPlayer, audio.data, rate));
-        } catch (error) {
-          // Malformed MP3 must not dead-end the session: same UX as no-audio.
-          console.warn('Failed to decode TTS audio for:', mark.text, error);
-          queue.push({ kind: 'chunk-skip', markName: mark.name });
-          continue;
+        if (streaming && ahead && aheadIndex === index) {
+          // This mark was prepared ahead while the previous one played: take
+          // its ready pieces instead of synthesizing again.
+          prepared = await ahead.take();
+          ahead = null;
+          aheadIndex = -1;
+        } else {
+          try {
+            const aheadPrepared = index === 0 ? this.#takePrepared(req, rate) : null;
+            prepared = await (aheadPrepared ??
+              this.#prepareChunkBuffer(webPlayer, audio.data, rate));
+          } catch (error) {
+            // Malformed MP3 must not dead-end the session: same UX as no-audio.
+            console.warn('Failed to decode TTS audio for:', mark.text, error);
+            queue.push({ kind: 'chunk-skip', markName: mark.name });
+            continue;
+          }
         }
         this.#recordDurations(voiceId, mark.text, audio.boundaries, prepared.trimmedDurationSec);
 
@@ -620,6 +720,15 @@ export class BufferedTTSClient implements TTSClient {
           mediaScale: prepared.trimmedDurationSec / prepared.buffer.duration,
           gapSec: gapAfterSentence(this.#sentenceGapSec, mark.text),
         });
+        // Drain accounting: this sentence just became audible, so the buffered
+        // seconds behind it leave the buffer. The adaptive target below reacts
+        // to how much generation time each played second actually cost.
+        this.#drainBuffer(prepared.trimmedDurationSec);
+      }
+      // Let any lookahead preparation finish before ending: its audio was
+      // produced for this session and dropping it would lose a sentence.
+      if (ahead) {
+        await ahead.settled.catch(() => {});
       }
       if (!signal.aborted && this.#activeGeneration === generation) {
         // Fires session-end synchronously when every mark was skipped or the
@@ -629,6 +738,114 @@ export class BufferedTTSClient implements TTSClient {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       queue.push({ kind: 'error', message });
+    }
+  }
+
+  // Whether the provider can deliver partial audio during synthesis. The
+  // Marmalade provider streams over an IPC channel; BufferedTTSClient cannot
+  // probe providers generically, so streaming is gated on the provider id.
+  // Other providers keep the all-at-once behavior unchanged.
+  #streamingCapable(): boolean {
+    return this.provider.id === 'marmalade-tts';
+  }
+
+  // Prepare ONE upcoming mark's audio while the current mark plays: synthesize
+  // it with chunk callbacks, decode/trim/time-stretch each piece as it lands,
+  // and hand the concatenated result to `take`. Failures settle the promise so
+  // the main loop falls back to synthesizing the mark itself with its own
+  // retry/skip/stop budgets — the lookahead never dead-ends a session.
+  #prepareAheadMark(mark: TTSMark, signal: AbortSignal, generation: number): PreparedMark {
+    const pieces: Promise<PreparedChunk>[] = [];
+    let settle!: { resolve: () => void; reject: (err: unknown) => void };
+    const settled = new Promise<void>((resolve, reject) => {
+      settle = { resolve, reject };
+    });
+    // Keep the rejection from being "unhandled" before the loop awaits it.
+    settled.catch(() => {});
+    const done = (async () => {
+      try {
+        const voiceId = await this.#voiceFor(mark.language, mark.voice);
+        if (signal.aborted || this.#activeGeneration !== generation) {
+          settle.resolve();
+          return;
+        }
+        await this.#synthesizeWithRetry(mark.language, mark.text, voiceId, signal, 3, (chunk) => {
+          if (signal.aborted || this.#activeGeneration !== generation) return;
+          // Each partial piece: wrap in WAV and prepare it right away, so
+          // by the time the loop reaches this mark the audio is ready.
+          pieces.push(
+            this.#prepareChunkBuffer(
+              this.#player as WebAudioPlayer,
+              pcmBytesToWav(chunk),
+              this.#rate,
+            ),
+          );
+          this.#bufferSecs += this.#estimatePieceSeconds(chunk);
+        });
+        settle.resolve();
+      } catch (error) {
+        settle.reject(error);
+      }
+    })();
+    void done;
+    return {
+      settled,
+      // Concatenate the prepared pieces into one chunk for the main loop.
+      take: async (): Promise<PreparedChunk> => {
+        await settled;
+        if (!pieces.length) throw new Error('lookahead produced no audio');
+        const parts = await Promise.all(pieces);
+        if (parts.length === 1) return parts[0]!;
+        // Pieces share the decoded context's sample rate; concatenate their
+        // channels in reading order and rebuild one buffer through the player.
+        const player = this.#player as WebAudioPlayer;
+        const sampleRate = parts[0]!.buffer.sampleRate;
+        let totalLength = 0;
+        for (const part of parts) totalLength += part.buffer.length;
+        const merged = new Float32Array(totalLength);
+        let offset = 0;
+        let trimmedDurationSec = 0;
+        for (const part of parts) {
+          const channel = part.buffer.getChannelData(0);
+          merged.set(channel, offset);
+          offset += channel.length;
+          trimmedDurationSec += part.trimmedDurationSec;
+        }
+        const buffer = await player.createMonoBuffer(merged, sampleRate);
+        applyEdgeFade(buffer.getChannelData(0), sampleRate);
+        return {
+          buffer,
+          trimStartSec: parts[0]!.trimStartSec,
+          trimmedDurationSec,
+        };
+      },
+    };
+  }
+
+  // Seconds of PLAYABLE audio one streamed PCM16 piece represents, at the
+  // engine's 24 kHz mono rate. Used only for buffer accounting; the exact
+  // duration comes from decoding.
+  #estimatePieceSeconds(chunk: Uint8Array): number {
+    return chunk.byteLength / 2 / 24_000;
+  }
+
+  // Drain accounting: `secondsJustPlayed` leaves the buffer as they become
+  // audible. The adaptive target then reacts to the measured margin — more
+  // headroom when generation is close to real-time, less when it runs far
+  // ahead — within the sane bounds above.
+  #drainBuffer(secondsJustPlayed: number): void {
+    this.#bufferSecs = Math.max(0, this.#bufferSecs - secondsJustPlayed);
+    if (this.#bufferSecs < STREAM_BUFFER_FLOOR_SEC) {
+      // Generation is barely ahead: raise the target so the next paragraph
+      // starts with more slack, up to the ceiling.
+      this.#bufferTargetSec = Math.min(
+        STREAM_BUFFER_CEILING_SEC,
+        this.#bufferTargetSec + secondsJustPlayed,
+      );
+    } else if (this.#bufferSecs > this.#bufferTargetSec * 2) {
+      // Far ahead already: relax toward the floor so unheard audio does not
+      // pile up after a stop or seek.
+      this.#bufferTargetSec = Math.max(STREAM_BUFFER_TARGET_SEC, this.#bufferTargetSec / 2);
     }
   }
 

@@ -65,6 +65,13 @@ export interface PrefetchOptions {
   // Called once per request when its audio arrives (or is already cached), so
   // the client can count it as buffered before playback asks for it.
   onDelivered?: (req: SpeechSynthesisRequest, result: SpeechSynthesisResult) => void;
+  // Streaming engines only: called each time a partial audio piece lands, in
+  // arrival order, while synthesis continues. The client schedules each piece
+  // as soon as it arrives instead of waiting for the whole response, which is
+  // what removes the inter-paragraph stalls for slow local engines. Pieces of
+  // one request concatenate into the final `audio`; callers that do not pass
+  // this keep the all-at-once behavior.
+  onChunk?: (req: SpeechSynthesisRequest, chunk: Uint8Array) => void;
 }
 
 export interface SpeechProvider {
