@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ort::environment::Environment;
-use ort::session::{builder::GraphOptimizationLevel, Session};
+use ort::session::{builder::GraphOptimizationLevel, Session, SessionInputValue};
 use ort::value::{DynTensor, DynTensorValueType, DynValue, Tensor};
 
 use super::bundle::PocketBundle;
@@ -496,6 +496,10 @@ impl PocketEngine {
     /// Run flow_lm_main once with the given sequence/text embeddings,
     /// carrying states through. When `capture` is true, reads the
     /// `conditioning` and `eos_logit` outputs (phase 3 needs them).
+    ///
+    /// State inputs are borrowed zero-copy over the slots' own storage (no
+    /// per-step clone); the owned sequence/text tensors are built first so
+    /// their borrows do not overlap the state borrows.
     fn run_flow_lm_main(
         &mut self,
         states: &mut PocketStates,
@@ -505,24 +509,29 @@ impl PocketEngine {
         text_shape: [usize; 3],
         capture: bool,
     ) -> Result<Option<ArCapture>, String> {
-        let mut inputs: Vec<(String, DynTensor)> = Vec::new();
-        inputs.push((
-            "sequence".into(),
-            Tensor::from_array((sequence_shape, sequence.to_vec()))
-                .map_err(err)?
-                .upcast(),
-        ));
-        inputs.push((
-            "text_embeddings".into(),
-            Tensor::from_array((text_shape, text_embeds.to_vec()))
-                .map_err(err)?
-                .upcast(),
-        ));
-        state::bind_state_inputs(&self.bundle.flow_lm_state_manifest, states, &mut inputs)?;
-        let outputs = self
-            .flow_lm_main
-            .run(inputs)
+        // Owned non-state inputs first (they clone their small slices into
+        // OrtValues; these are tiny relative to the KV caches).
+        let seq_tensor = Tensor::from_array((sequence_shape, sequence.to_vec()))
             .map_err(err)?;
+        let text_tensor = Tensor::from_array((text_shape, text_embeds.to_vec()))
+            .map_err(err)?;
+
+        // Borrowed state inputs over the slots' storage. Built in a nested
+        // scope so the mutable borrows of `states` end before we touch the
+        // session and then update the states from the outputs.
+        let outputs = {
+            let mut inputs: Vec<(String, SessionInputValue<'_>)> =
+                Vec::with_capacity(2 + states.len());
+            inputs.push(("sequence".into(), seq_tensor.into()));
+            inputs.push(("text_embeddings".into(), text_tensor.into()));
+            state::bind_state_inputs_borrowed(
+                &self.bundle.flow_lm_state_manifest,
+                states,
+                &mut inputs,
+            )?;
+            self.flow_lm_main.run(inputs).map_err(err)?
+        };
+
         let captured = if capture {
             let cond_value = outputs
                 .get("conditioning")
@@ -629,20 +638,19 @@ impl PocketEngine {
         for range in state::batches(num_frames, batch) {
             let n = range.end - range.start;
             let part: Vec<f32> = latents[range.start * dim..range.end * dim].to_vec();
-            let mut inputs: Vec<(String, DynTensor)> = Vec::new();
-            inputs.push((
-                "latent".into(),
-                Tensor::from_array(([1usize, n, dim], part)).map_err(err)?.upcast(),
-            ));
-            state::bind_state_inputs(
-                &self.bundle.mimi_state_manifest,
-                &mimi_states,
-                &mut inputs,
-            )?;
-            let outputs = self
-                .mimi_decoder
-                .run(inputs)
-                .map_err(err)?;
+            let latent_tensor = Tensor::from_array(([1usize, n, dim], part)).map_err(err)?;
+            // Borrowed zero-copy state inputs over the slots' storage.
+            let outputs = {
+                let mut inputs: Vec<(String, SessionInputValue<'_>)> =
+                    Vec::with_capacity(1 + mimi_states.len());
+                inputs.push(("latent".into(), latent_tensor.into()));
+                state::bind_state_inputs_borrowed(
+                    &self.bundle.mimi_state_manifest,
+                    &mut mimi_states,
+                    &mut inputs,
+                )?;
+                self.mimi_decoder.run(inputs).map_err(err)?
+            };
             let value = outputs
                 .get("audio_frame")
                 .ok_or("mimi_decoder did not return 'audio_frame'")?;

@@ -8,13 +8,22 @@
 //!   - `ones`  â†’ 1 (bool "first" flags in streaming convolutions)
 //!   - `empty` â†’ a zero-element tensor (length sentinels)
 //!
-//! Every run copies its state outputs back into owned storage; the next run
-//! binds fresh input tensors from it. That is the same semantics the Android
-//! carry implements (its run's outputs become the next run's inputs), with
-//! Rust ownership instead of reference counting.
+//! Zero-copy input carry: each run binds its state inputs as BORROWED tensors
+//! (`ort::value::TensorRefMut`) over the slot's own storage, so ORT reads the
+//! current state in place instead of cloning it into a fresh OrtValue every
+//! step. That removes 18 (flow_lm) / 56 (mimi) per-run allocations and memcpys
+//! that previously dominated the autoregressive loop. The output side still
+//! copies ORT's freshly allocated outputs back into owned storage (required:
+//! normal `Session::run` allocates new output OrtValues each call); full
+//! output-side zero-copy would need IoBinding with preallocated outputs, which
+//! is unsafe here because the dyncache graphs return variable-shaped caches.
+//!
+//! dtype note: bool slots are stored as `Vec<bool>` (ORT bool tensors are one
+//! byte per element, same as Rust `bool`), so they can be borrowed directly
+//! without a per-run byteâ†’bool mapping allocation.
 
-use ort::session::SessionOutputs;
-use ort::value::{DynTensor, Tensor};
+use ort::session::{SessionInputValue, SessionOutputs};
+use ort::value::{DynTensor, DynValueRefMut, Tensor, TensorRefMut};
 
 use super::bundle::{PocketBundle, StateDtype, StateFill, StateSpec};
 
@@ -49,7 +58,9 @@ pub struct StateSlot {
     pub shape: Vec<i64>,
     float_data: Vec<f32>,
     int_data: Vec<i64>,
-    bool_data: Vec<u8>,
+    // Stored as Rust `bool` (one byte, matching ORT's bool tensor element) so
+    // the slot can be borrowed directly as an input without a per-run mapping.
+    bool_data: Vec<bool>,
 }
 
 impl StateSlot {
@@ -78,9 +89,9 @@ impl StateSlot {
                 }
             }
             StateDtype::Bool => {
-                slot.bool_data = vec![0u8; count];
+                slot.bool_data = vec![false; count];
                 if spec.fill == StateFill::Ones {
-                    slot.bool_data.iter_mut().for_each(|v| *v = 1);
+                    slot.bool_data.iter_mut().for_each(|v| *v = true);
                 }
             }
         }
@@ -89,6 +100,10 @@ impl StateSlot {
 
     /// A fresh owned input tensor over this slot's current data. An empty
     /// slot produces a zero-element tensor with the declared shape.
+    ///
+    /// Kept for the load-time dyncache probe and any caller that needs an
+    /// owned (non-borrowing) tensor. The hot AR/decode paths use
+    /// [`bind_state_inputs_borrowed`] instead, which avoids cloning the slot.
     pub fn bind_as_tensor(&self) -> Result<DynTensor, String> {
         let shape: Vec<usize> = self.shape.iter().map(|&d| d.max(0) as usize).collect();
         match self.dtype {
@@ -98,12 +113,29 @@ impl StateSlot {
             StateDtype::Int64 => Ok(Tensor::from_array((shape, self.int_data.clone()))
                 .map_err(state_err)?
                 .upcast()),
-            // ORT bool tensors are one byte per element; ort's typed tensor
-            // for bool takes Rust bools, so map the stored bytes across.
-            StateDtype::Bool => {
-                let bools: Vec<bool> = self.bool_data.iter().map(|&b| b != 0).collect();
-                Ok(Tensor::from_array((shape, bools)).map_err(state_err)?.upcast())
-            }
+            StateDtype::Bool => Ok(Tensor::from_array((shape, self.bool_data.clone()))
+                .map_err(state_err)?
+                .upcast()),
+        }
+    }
+
+    /// Borrow this slot's storage as an input tensor view — no clone. The
+    /// returned `DynValueRefMut` borrows the slot's data for as long as it
+    /// lives; ORT reads it in place during `Session::run`. Only one borrowed
+    /// view per slot may exist at a time (the borrow is exclusive), which is
+    /// exactly the invariant the run loop upholds: bind, run, then update.
+    pub fn bind_as_borrowed(&mut self) -> Result<DynValueRefMut<'_>, String> {
+        let shape: Vec<usize> = self.shape.iter().map(|&d| d.max(0) as usize).collect();
+        match self.dtype {
+            StateDtype::Float32 => Ok(TensorRefMut::from_array_view_mut((shape, self.float_data.as_mut_slice()))
+                .map_err(state_err)?
+                .into_dyn()),
+            StateDtype::Int64 => Ok(TensorRefMut::from_array_view_mut((shape, self.int_data.as_mut_slice()))
+                .map_err(state_err)?
+                .into_dyn()),
+            StateDtype::Bool => Ok(TensorRefMut::from_array_view_mut((shape, self.bool_data.as_mut_slice()))
+                .map_err(state_err)?
+                .into_dyn()),
         }
     }
 
@@ -120,7 +152,7 @@ impl StateSlot {
         self.shape = shape;
         self.int_data = data;
     }
-    fn set_bytes(&mut self, shape: Vec<i64>, data: Vec<u8>) {
+    fn set_bytes(&mut self, shape: Vec<i64>, data: Vec<bool>) {
         self.shape = shape;
         self.bool_data = data;
     }
@@ -142,6 +174,9 @@ pub fn init_states(manifest: &[StateSpec]) -> PocketStates {
 }
 
 /// Fresh input tensors for every state slot, appended to `inputs`.
+///
+/// Owned path (clones each slot): kept for the load-time dyncache probe and
+/// any non-hot caller. The AR/decode loops use [`bind_state_inputs_borrowed`].
 pub fn bind_state_inputs(
     manifest: &[StateSpec],
     states: &PocketStates,
@@ -157,6 +192,38 @@ pub fn bind_state_inputs(
     Ok(())
 }
 
+/// Borrowed zero-copy state inputs: instead of cloning every slot into a fresh
+/// OrtValue, each slot's own storage is borrowed as an input tensor view that
+/// ORT reads in place during the run. Appends `(name, SessionInputValue)` pairs
+/// built from mutable borrows of `states`' slots.
+///
+/// Safety of disjoint borrows: `states` is indexed by position and each entry's
+/// data field is borrowed at most once, so the exclusive borrows never overlap.
+/// The returned values borrow `states` for as long as they live; the caller must
+/// run the session before mutating `states` again (the run loop does exactly
+/// that: bind â†’ run â†’ update).
+pub fn bind_state_inputs_borrowed<'s>(
+    manifest: &[StateSpec],
+    states: &'s mut PocketStates,
+    inputs: &mut Vec<(String, SessionInputValue<'s>)>,
+) -> Result<(), String> {
+    // Manifest and storage are kept in the same order by init_states (both
+    // built from the same manifest). Assert that invariant once, then borrow
+    // each slot in manifest order directly — no positional mapping, no moving
+    // out of a Vec, no placeholders.
+    debug_assert_eq!(manifest.len(), states.len());
+    for (spec, (name, slot)) in manifest.iter().zip(states.iter_mut()) {
+        if spec.input_name != *name {
+            return Err(format!(
+                "state order mismatch: manifest {:?} vs storage {:?}",
+                spec.input_name, name
+            ));
+        }
+        inputs.push((spec.input_name.clone(), slot.bind_as_borrowed()?.into()));
+    }
+    Ok(())
+}
+
 /// Copy an output tensor into this slot, resizing storage as needed.
 pub fn update_slot_from_output(slot: &mut StateSlot, out: &DynTensor) -> Result<(), String> {
     let shape: Vec<i64> = out.shape().iter().copied().collect();
@@ -168,12 +235,8 @@ pub fn update_slot_from_output(slot: &mut StateSlot, out: &DynTensor) -> Result<
         slot.set_int(shape, data.to_vec());
         return Ok(());
     }
-    if let Ok((_, data)) = out.try_extract_tensor::<u8>() {
-        slot.set_bytes(shape, data.to_vec());
-        return Ok(());
-    }
     if let Ok((_, data)) = out.try_extract_tensor::<bool>() {
-        slot.set_bytes(shape, data.iter().map(|&b| b as u8).collect());
+        slot.set_bytes(shape, data.to_vec());
         return Ok(());
     }
     Err(format!(
