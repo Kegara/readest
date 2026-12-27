@@ -23,6 +23,17 @@ souvlaki = { version = "0.8", default-features = false, features = ["use_zbus"] 
 serde_json = "1"
 base64 = "0.22"
 
+# Marmalade TTS (local ONNX speech synthesis). Windows only for now: the
+# engine loads onnxruntime.dll at runtime from the app's data directory, so
+# `load-dynamic` keeps every other target buildable without the native lib.
+[target.'cfg(windows)'.dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = [
+  "std",
+  "load-dynamic",
+  "tracing",
+] }
+unicode-normalization = "0.1"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 tauri = { version = "2", features = ["protocol-asset"] }
 cpal = "=0.16.0"

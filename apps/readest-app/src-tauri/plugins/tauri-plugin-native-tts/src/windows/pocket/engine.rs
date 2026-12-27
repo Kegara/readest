@@ -1,0 +1,963 @@
+﻿//! The Marmalade TTS inference engine: Kyutai Pocket TTS on ONNX Runtime,
+//! ported from the Android app's `PocketEngine.kt`. Loads a bundle directory
+//! (bundle.json + 4 ONNX graphs + tokenizer.model + speaker_proj.npy +
+//! bos_before_voice.npy), initializes all four sessions, and synthesizes
+//! text to PCM at the bundle's sample rate.
+//!
+//! Pipeline per chunk (matches the Android engine's phases):
+//!   phase 1  flow_lm_main with sequence=[1,0,32], text=bos++voice_emb
+//!   phase 2  flow_lm_main with sequence=[1,0,32], text=text_conditioner(tokens)
+//!   phase 3  per latent frame: flow_lm_main sequence=[1,1,32] (previous
+//!            latent; NaN on the first step) Ã¢â€ â€™ conditioning + eos_logit,
+//!            then flow_lm_flow Euler-integrates x from noise toward it
+//!   decode   mimi_decoder in exact batches (ring-limit sized slices)
+//!
+//! State carry: each run's state outputs are copied into owned storage and
+//! the next run binds fresh inputs from it Ã¢â‚¬â€ the same semantics as the
+//! Android zero-copy carry, expressed with Rust ownership.
+//!
+//! Thread-safety: one engine instance owns all sessions; synthesis takes
+//! `&mut self`, excluding concurrent runs. Cancellation is cooperative: the
+//! AR loop checks the flag between frames.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use ort::environment::Environment;
+use ort::session::{builder::GraphOptimizationLevel, Session};
+use ort::value::{DynTensor, DynTensorValueType, DynValue, Tensor};
+
+use super::bundle::PocketBundle;
+use super::eos_gate::EosGate;
+use super::npy;
+use super::preprocess;
+use super::state::{self, PocketStates};
+use super::tokenizer::PocketTokenizer;
+use super::voices;
+
+/// Euler integration steps for flow_lm_flow. Upstream ships 1 (LSD trains
+/// the flow to collapse into one step).
+const LSD_DECODE_STEPS: usize = 1;
+
+/// Absolute bound on each component of the initial noise vector (upstream's
+/// `noise_clamp`; truncates fat-tail draws that decode to degraded audio).
+const NOISE_CLAMP_ABS: f32 = 3.0;
+
+/// Belt-and-braces ceiling on generated frames per chunk.
+const MAX_FRAMES_HARD_CAP: usize = 500;
+
+/// One synthesized chunk's audio.
+pub struct SynthChunk {
+    /// Mono PCM16 at the bundle's sample rate.
+    pub pcm: Vec<i16>,
+    pub sample_rate: u32,
+}
+
+/// Live state of an in-flight autoregressive synthesis for one chunk.
+struct ArSession {
+    /// The chunk's carried flow_lm states (primed by phases 1+2).
+    flow_states: PocketStates,
+    previous_latent: Vec<f32>,
+    frame_idx: usize,
+    max_frames: usize,
+    gate: EosGate,
+    done: bool,
+}
+
+/// What a phase-3 `flow_lm_main` call returns.
+struct ArCapture {
+    conditioning: Vec<f32>,
+    eos_logit: f32,
+}
+
+pub struct PocketEngine {
+    /// The ONNX Runtime environment. Held so the sessions' lifetime is tied
+    /// to the engine; ort never reads it back after session creation.
+    #[allow(dead_code)]
+    env: Environment,
+    bundle: PocketBundle,
+    tokenizer: PocketTokenizer,
+    text_conditioner: Session,
+    mimi_decoder: Session,
+    flow_lm_main: Session,
+    flow_lm_flow: Session,
+    bos_before_voice: Vec<f32>,
+    speaker_projection: Vec<f32>,
+    /// Shared latents file (every voice's `[frames, 32]` latent concatenated).
+    latents_path: PathBuf,
+    /// Latent cache: voice key Ã¢â€ â€™ embedding (latent Ãƒâ€” projection).
+    voice_embeddings: Mutex<HashMap<String, Vec<f32>>>,
+    /// Engine id used for gain lookup ("pocket-tts-es" etc.).
+    engine_name: String,
+    /// Set while a synthesis runs; the AR loop checks it between frames.
+    cancelled: Arc<AtomicBool>,
+    rng_state: AtomicU32,
+    /// flow_lm_main's KV caches may be bound shorter than the manifest's
+    /// declared rows (dyncache graphs). Probed once at load.
+    dynamic_flow_cache: bool,
+}
+
+impl PocketEngine {
+    /// Load an engine from a bundle directory. `latents_path` is the shared
+    /// `latents.bin` carrying every voice's latent. `onnxruntime_path` is the
+    /// ONNX Runtime dynamic library to load (Windows: the bundled
+    /// `onnxruntime.dll`).
+    pub fn load(
+        engine_dir: &Path,
+        engine_name: &str,
+        latents_path: PathBuf,
+        onnxruntime_path: &Path,
+    ) -> Result<Self, String> {
+        let bundle_path = engine_dir.join("bundle.json");
+        let bundle = PocketBundle::load(&bundle_path)?;
+
+        // Refuse a download that holds a voice encoder: these precomputed
+        // voices are the only ones (no cloning capability).
+        if bundle.onnx_files.names_encoder || has_encoder_file(engine_dir) {
+            return Err(format!(
+                "{} holds a voice encoder; it must not",
+                engine_dir.display()
+            ));
+        }
+
+        let tokenizer_path = engine_dir.join("tokenizer.model");
+        let tokenizer = PocketTokenizer::load(&tokenizer_path)?;
+
+        let bos_path = engine_dir.join("bos_before_voice.npy");
+        let bos = npy::read_float32(&bos_path).map_err(|e| format!("bos_before_voice.npy: {e}"))?;
+        if bos.data.len() != bundle.conditioning_dim as usize {
+            return Err(format!(
+                "bos_before_voice.npy has {} floats; expected {}",
+                bos.data.len(),
+                bundle.conditioning_dim
+            ));
+        }
+
+        let proj_path = engine_dir.join("speaker_proj.npy");
+        let projection =
+            npy::read_float32(&proj_path).map_err(|e| format!("speaker_proj.npy: {e}"))?;
+        if projection.shape.len() != 2
+            || projection.shape[0] != voices::LATENT_DIM
+            || projection.shape[1] != bundle.conditioning_dim as usize
+        {
+            return Err(format!(
+                "speaker_proj.npy shape {:?}, expected [32, {}]",
+                projection.shape, bundle.conditioning_dim
+            ));
+        }
+
+        // ONNX Runtime environment from the bundled dylib.
+        let env = ort::init_from(onnxruntime_path)
+            .map_err(|e| format!("ONNX Runtime at {}: {e}", onnxruntime_path.display()))?
+            .build()
+            .map_err(|e| format!("ONNX Runtime environment: {e}"))?;
+
+        // Sessions: CPU execution provider only. Threads: physical cores (or
+        // the parallelism cap when detection is unavailable), never logical
+        // processors — batch-1 graphs gain nothing from SMT siblings and
+        // oversubscription costs sync time (bench: 12 threads == 6 within
+        // noise, both beat 3–4). Same thread count for all four sessions:
+        // the old asymmetric half-split measured slower on desktop CPUs
+        // (the big.LITTLE reasoning behind it does not transfer). Intra-op
+        // spinning is disabled: with ~25 short runs per second its wake-up
+        // waits burned whole cores between frames (bench: AR frame 98 ms →
+        // 40 ms; parity with the Android engine's session plan).
+        let threads = physical_cores().unwrap_or_else(|| {
+            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+        });
+        let text_conditioner =
+            make_session(&env, engine_dir, &bundle.onnx_files.text_conditioner, threads)?;
+        let mimi_decoder =
+            make_session(&env, engine_dir, &bundle.onnx_files.mimi_decoder, threads)?;
+        let mut flow_lm_main =
+            make_session(&env, engine_dir, &bundle.onnx_files.flow_lm_main, threads)?;
+        let flow_lm_flow =
+            make_session(&env, engine_dir, &bundle.onnx_files.flow_lm_flow, threads)?;
+
+        // Probe whether flow_lm_main's KV cache axis is dynamic (the
+        // `*_dyncache` exports resize it; the shipped legacy graphs reject
+        // any other length). One tiny run per graph with a shortened cache
+        // tells us: success => per-chunk cache sizing is safe, failure =>
+        // always use the declared rows. Probed on throwaway states so a
+        // failing graph never poisons a real synthesis.
+        let dynamic_flow_cache = Self::probe_dynamic_flow_cache(&mut flow_lm_main, &bundle);
+
+        Ok(Self {
+            env,
+            bundle,
+            tokenizer,
+            text_conditioner,
+            mimi_decoder,
+            flow_lm_main,
+            flow_lm_flow,
+            bos_before_voice: bos.data,
+            speaker_projection: projection.data,
+            latents_path,
+            voice_embeddings: Mutex::new(HashMap::new()),
+            engine_name: engine_name.to_string(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            rng_state: AtomicU32::new(0x2545_F491),
+            dynamic_flow_cache,
+        })
+    }
+
+    /// The bundle's language tag.
+    pub fn language(&self) -> &str {
+        &self.bundle.language
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.bundle.sample_rate as u32
+    }
+
+    /// Voices this engine can speak: its language's offered set whose latent
+    /// is present in the latents file.
+    pub fn available_voices(&self, language_code: &str) -> Vec<voices::VoiceInfo> {
+        voices::voices_for(language_code)
+            .into_iter()
+            .filter(|v| voices::latent_location(v.key).is_some())
+            .collect()
+    }
+
+    /// Whether flow_lm_main's KV caches may be bound at a shorter length than
+    /// the manifest declares. Set once at load by probing the graph with a
+    /// resized cache axis; when false every run uses the declared size.
+    pub fn dynamic_flow_cache(&self) -> bool {
+        self.dynamic_flow_cache
+    }
+
+    /// Probe: does flow_lm_main accept a KV cache axis shorter than the
+    /// manifest declares (the `*_dyncache` exports do; legacy static graphs
+    /// reject any other length)? One minimal phase-3-shaped run on throwaway
+    /// states answers it; any graph error means static and the engine keeps
+    /// the declared size everywhere. Costs one tiny inference at load.
+    fn probe_dynamic_flow_cache(session: &mut Session, bundle: &PocketBundle) -> bool {
+        // Nothing to resize when the manifest declares <=64 rows or no cache.
+        if !matches!(state::flow_rows(&bundle.flow_lm_state_manifest), Ok(rows) if rows > 64) {
+            return false;
+        }
+        let shortened = state::flow_lm_manifest_at(bundle, 64);
+        let states = state::init_states(&shortened);
+        let dim = bundle.conditioning_dim as usize;
+        let latent = bundle.latent_dim as usize;
+        let mut inputs: Vec<(String, DynTensor)> = Vec::with_capacity(2 + shortened.len());
+        inputs.push((
+            "sequence".into(),
+            Tensor::from_array(([1usize, 1usize, latent], vec![f32::NAN; latent]))
+                .map(|t| t.upcast())
+                .unwrap(),
+        ));
+        inputs.push((
+            "text_embeddings".into(),
+            Tensor::from_array(([1usize, 0usize, dim], Vec::<f32>::new()))
+                .map(|t| t.upcast())
+                .unwrap(),
+        ));
+        if state::bind_state_inputs(&shortened, &states, &mut inputs).is_err() {
+            return false;
+        }
+        session.run(inputs).is_ok()
+    }
+
+    /// The default voice for a language (its featured voice when present).
+    pub fn default_voice(&self, language_code: &str) -> Option<String> {
+        self.available_voices(language_code)
+            .first()
+            .map(|v| v.key.to_string())
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    /// The engine's cancellation flag, for racing a cancel against a running
+    /// synth from another thread.
+    pub fn cancel_handle(&self) -> Arc<AtomicBool> {
+        self.cancelled.clone()
+    }
+
+    /// Synthesize `text` with `voice_key` (a voice key like "zerocool").
+    /// Returns one chunk per sentence-sized mini-chunk, in order. Blocks
+    /// until done or cancelled; `progress` receives cumulative PCM bytes.
+    pub fn synthesize(
+        &mut self,
+        text: &str,
+        voice_key: &str,
+        progress: &(dyn Fn(usize) + Send + Sync),
+    ) -> Result<Vec<SynthChunk>, String> {
+        self.cancelled.store(false, Ordering::Relaxed);
+        let voice_embedding = self.voice_embedding(voice_key)?;
+        let prepared = preprocess::prepare_chunk(text, &self.bundle);
+        if prepared.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let chunks = self.chunk_text(&prepared);
+        let mut out = Vec::with_capacity(chunks.len());
+        let mut produced = 0usize;
+        for chunk in &chunks {
+            if self.cancelled.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+            let pcm = self.synthesize_chunk(chunk, &voice_embedding, voice_key)?;
+            produced += pcm.len() * 2;
+            progress(produced);
+            out.push(SynthChunk {
+                pcm,
+                sample_rate: self.sample_rate(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// One mini-chunk end to end: tokenize, condition, AR-generate latents,
+    /// decode with mimi, apply gain and fade.
+    fn synthesize_chunk(
+        &mut self,
+        chunk: &str,
+        voice_embedding: &[f32],
+        voice_key: &str,
+    ) -> Result<Vec<i16>, String> {
+        let prepared = preprocess::prepare_chunk(chunk, &self.bundle);
+        let tokens = self.tokenizer.encode(&prepared);
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let max_tokens = self.bundle.max_token_per_chunk as usize;
+        if tokens.len() > max_tokens {
+            return Err(format!(
+                "chunk has {} tokens (cap {max_tokens}); the chunker should have prevented this",
+                tokens.len()
+            ));
+        }
+
+        let mut ar = self.start_ar_session(voice_embedding, &tokens, chunk)?;
+        // The voice's locked sampling temperature (#232 equivalent).
+        let noise_std = voices::temperature(voice_key).sqrt();
+        let mut latents: Vec<f32> = Vec::new();
+        let dim = self.bundle.latent_dim as usize;
+        loop {
+            if self.cancelled.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+            match self.step_ar(&mut ar, noise_std)? {
+                Some(latent) => {
+                    latents.extend_from_slice(&latent);
+                    if latents.len() / dim >= MAX_FRAMES_HARD_CAP {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+
+        // Decode: mimi in exact batches.
+        let num_frames = latents.len() / dim;
+        let pcm_f32 = self.decode_latents(&latents, num_frames)?;
+        // Voice gain (#228 equivalent), then the chunk-end fade (#223).
+        let gain = voices::gain_db(&self.engine_name, voice_key);
+        let mut pcm = pcm_f32;
+        if gain != 0.0 {
+            let linear = 10f32.powf(gain / 20.0);
+            for s in pcm.iter_mut() {
+                *s *= linear;
+            }
+        }
+        fade_out_tail(&mut pcm, (self.bundle.sample_rate as usize) * 40 / 1000);
+        Ok(pcm_f32_to_pcm16(&pcm))
+    }
+
+    /// Phase 1 (voice conditioning) + phase 2 (text conditioning), leaving
+    /// the flow_lm state primed for the AR loop.
+    fn start_ar_session(
+        &mut self,
+        voice_embedding: &[f32],
+        tokens: &[u32],
+        original_text: &str,
+    ) -> Result<ArSession, String> {
+        let prompt_rows =
+            voice_embedding.len() / self.bundle.conditioning_dim as usize
+                + if self.bundle.insert_bos_before_voice { 1 } else { 0 };
+
+        // Size this chunk's KV caches to what it can actually use instead of
+        // the manifest's full declared rows: every AR step binds and copies
+        // all state slots, so the declared cache size is per-frame memory
+        // traffic (bench: 1000→448 rows cut the AR frame from ~39 ms to
+        // ~23 ms with bit-identical latents). Port of Android's
+        // PocketCacheShapes.flowLenFor; only applied when the load-time
+        // probe confirmed the graph accepts a resized cache axis.
+        let estimate = estimate_max_frames(&self.bundle, tokens.len());
+        let declared_rows =
+            state::flow_rows(&self.bundle.flow_lm_state_manifest).unwrap_or(MAX_FRAMES_HARD_CAP);
+        let cache_rows = if self.dynamic_flow_cache {
+            // roundUp64(prompt + tokens + frame cap), never past the export's
+            // declared position-table length.
+            let need = prompt_rows + tokens.len() + estimate.min(MAX_FRAMES_HARD_CAP);
+            (need.div_ceil(64) * 64).min(declared_rows)
+        } else {
+            declared_rows
+        };
+        let manifest = if cache_rows < declared_rows {
+            state::flow_lm_manifest_at(&self.bundle, cache_rows)
+        } else {
+            self.bundle.flow_lm_state_manifest.clone()
+        };
+        let mut flow_states = state::init_states(&manifest);
+
+        // PHASE 1: text_embeddings = bos_before_voice ++ voice_embedding.
+        let total_frames = prompt_rows;
+        let mut concat =
+            Vec::with_capacity(total_frames * self.bundle.conditioning_dim as usize);
+        if self.bundle.insert_bos_before_voice {
+            concat.extend_from_slice(&self.bos_before_voice);
+        }
+        concat.extend_from_slice(voice_embedding);
+        self.run_flow_lm_main(
+            &mut flow_states,
+            &[],
+            [1, 0, self.bundle.latent_dim as usize],
+            &concat,
+            [1, total_frames, self.bundle.conditioning_dim as usize],
+            false,
+        )?;
+
+        // PHASE 2: text embeddings from the conditioner.
+        let embeddings = self.run_text_conditioner(tokens)?;
+        self.run_flow_lm_main(
+            &mut flow_states,
+            &[],
+            [1, 0, self.bundle.latent_dim as usize],
+            &embeddings,
+            [1, tokens.len(), self.bundle.conditioning_dim as usize],
+            false,
+        )?;
+
+        // Each AR frame writes one cache row; stop before the (possibly
+        // resized) cache overflows instead of letting the graph throw.
+        let max_frames =
+            state::frame_budget(estimate, cache_rows, prompt_rows, tokens.len()).min(MAX_FRAMES_HARD_CAP);
+
+        Ok(ArSession {
+            flow_states,
+            previous_latent: vec![f32::NAN; self.bundle.latent_dim as usize],
+            frame_idx: 0,
+            max_frames,
+            gate: EosGate::new(
+                frames_after_eos(&self.bundle, original_text),
+                super::eos_gate::CONFIRM_LOGIT,
+                self.bundle.eos_threshold,
+                self.bundle.min_frames_before_eos as usize,
+            ),
+            done: false,
+        })
+    }
+
+    /// Advance the AR session by one frame. Returns the new latent, or
+    /// `None` when the session is done (max frames or EOS gate ended it).
+    fn step_ar(&mut self, ar: &mut ArSession, noise_std: f32) -> Result<Option<Vec<f32>>, String> {
+        if ar.done || ar.frame_idx >= ar.max_frames {
+            return Ok(None);
+        }
+        let capture = self.run_flow_lm_main_capture(
+            &mut ar.flow_states,
+            &ar.previous_latent.clone(),
+            [1, 1, self.bundle.latent_dim as usize],
+            &[],
+            [1, 0, self.bundle.conditioning_dim as usize],
+        )?;
+        let next = self.flow_euler(&capture.conditioning, noise_std)?;
+        let should_stop = ar.gate.on_frame(ar.frame_idx, capture.eos_logit);
+        ar.previous_latent = next.clone();
+        ar.frame_idx += 1;
+        ar.done = should_stop;
+        Ok(Some(next))
+    }
+
+    /// `text_conditioner(tokens)` Ã¢â€ â€™ flat embeddings `[T, conditioningDim]`.
+    fn run_text_conditioner(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        let token_ids: Vec<i64> = tokens.iter().map(|&t| t as i64).collect();
+        let input = Tensor::from_array(([1usize, tokens.len()], token_ids)).map_err(err)?;
+        let outputs = self
+            .text_conditioner
+            .run(ort::inputs!["token_ids" => input])
+            .map_err(err)?;
+        let value = outputs
+            .get("embeddings")
+            .ok_or("text_conditioner did not return 'embeddings'")?;
+        let tensor = value
+            .view()
+            .downcast::<DynTensorValueType>()
+            .map_err(|e| format!("embeddings: {e}"))?;
+        let (_, data) = tensor.try_extract_tensor::<f32>().map_err(|e| format!("{e}"))?;
+        Ok(data.to_vec())
+    }
+
+    /// Run flow_lm_main once with the given sequence/text embeddings,
+    /// carrying states through. When `capture` is true, reads the
+    /// `conditioning` and `eos_logit` outputs (phase 3 needs them).
+    fn run_flow_lm_main(
+        &mut self,
+        states: &mut PocketStates,
+        sequence: &[f32],
+        sequence_shape: [usize; 3],
+        text_embeds: &[f32],
+        text_shape: [usize; 3],
+        capture: bool,
+    ) -> Result<Option<ArCapture>, String> {
+        let mut inputs: Vec<(String, DynTensor)> = Vec::new();
+        inputs.push((
+            "sequence".into(),
+            Tensor::from_array((sequence_shape, sequence.to_vec()))
+                .map_err(err)?
+                .upcast(),
+        ));
+        inputs.push((
+            "text_embeddings".into(),
+            Tensor::from_array((text_shape, text_embeds.to_vec()))
+                .map_err(err)?
+                .upcast(),
+        ));
+        state::bind_state_inputs(&self.bundle.flow_lm_state_manifest, states, &mut inputs)?;
+        let outputs = self
+            .flow_lm_main
+            .run(inputs)
+            .map_err(err)?;
+        let captured = if capture {
+            let cond_value = outputs
+                .get("conditioning")
+                .ok_or("flow_lm_main did not return 'conditioning'")?;
+            let cond_tensor = cond_value
+                .view()
+                .downcast::<DynTensorValueType>()
+                .map_err(|e| format!("conditioning: {e}"))?;
+            let (_, cond) = cond_tensor.try_extract_tensor::<f32>().map_err(|e| format!("{e}"))?;
+            let eos_value = outputs
+                .get("eos_logit")
+                .ok_or("flow_lm_main did not return 'eos_logit'")?;
+            let eos_tensor = eos_value
+                .view()
+                .downcast::<DynTensorValueType>()
+                .map_err(|e| format!("eos_logit: {e}"))?;
+            let (_, eos) = eos_tensor.try_extract_tensor::<f32>().map_err(|e| format!("{e}"))?;
+            Some(ArCapture {
+                conditioning: cond.to_vec(),
+                eos_logit: eos.first().copied().unwrap_or(f32::NEG_INFINITY),
+            })
+        } else {
+            None
+        };
+        state::update_states_from_result(&self.bundle.flow_lm_state_manifest, &outputs, states)?;
+        Ok(captured)
+    }
+
+    /// Same as `run_flow_lm_main` but always captures (phase 3).
+    fn run_flow_lm_main_capture(
+        &mut self,
+        states: &mut PocketStates,
+        sequence: &[f32],
+        sequence_shape: [usize; 3],
+        text_embeds: &[f32],
+        text_shape: [usize; 3],
+    ) -> Result<ArCapture, String> {
+        self.run_flow_lm_main(states, sequence, sequence_shape, text_embeds, text_shape, true)?
+            .ok_or_else(|| "capture requested but none returned".to_string())
+    }
+
+    /// Euler-integrated flow matching: walks x from random noise toward the
+    /// conditioning target across LSD_DECODE_STEPS flow-net calls.
+    fn flow_euler(&mut self, conditioning: &[f32], noise_std: f32) -> Result<Vec<f32>, String> {
+        let latent_dim = self.bundle.latent_dim as usize;
+        let mut current: Vec<f32> = Vec::with_capacity(latent_dim);
+        for _ in 0..latent_dim {
+            let mut x = self.next_gaussian() * noise_std;
+            // Rejection sample (trunc_normal_ semantics).
+            while x > NOISE_CLAMP_ABS || x < -NOISE_CLAMP_ABS {
+                x = self.next_gaussian() * noise_std;
+            }
+            current.push(x);
+        }
+        let steps = LSD_DECODE_STEPS;
+        let dt = 1.0 / steps as f32;
+        let c_tensor =
+            Tensor::from_array(([1usize, conditioning.len()], conditioning.to_vec())).map_err(err)?;
+        for j in 0..steps {
+            let s = j as f32 / steps as f32;
+            let t = (j + 1) as f32 / steps as f32;
+            let s_tensor = Tensor::from_array(([1usize, 1usize], vec![s])).map_err(err)?;
+            let t_tensor = Tensor::from_array(([1usize, 1usize], vec![t])).map_err(err)?;
+            let x_tensor =
+                Tensor::from_array(([1usize, latent_dim], current.clone())).map_err(err)?;
+            let outputs = self
+                .flow_lm_flow
+                .run(ort::inputs![
+                    "c" => c_tensor.view(),
+                    "s" => s_tensor,
+                    "t" => t_tensor,
+                    "x" => x_tensor,
+                ])
+                .map_err(err)?;
+            let value = outputs
+                .get("flow_dir")
+                .ok_or("flow_lm_flow did not return 'flow_dir'")?;
+            let tensor = value
+                .view()
+                .downcast::<DynTensorValueType>()
+                .map_err(|e| format!("flow_dir: {e}"))?;
+            let (_, data) = tensor.try_extract_tensor::<f32>().map_err(|e| format!("{e}"))?;
+            for k in 0..latent_dim {
+                current[k] += data[k] * dt;
+            }
+        }
+        Ok(current)
+    }
+
+    /// Decode latent frames through mimi in exact batches.
+    fn decode_latents(&mut self, latents: &[f32], num_frames: usize) -> Result<Vec<f32>, String> {
+        if latents.is_empty() || num_frames == 0 {
+            return Ok(Vec::new());
+        }
+        let dim = self.bundle.latent_dim as usize;
+        let spf = self.bundle.samples_per_frame as usize;
+        let capacity = state::mimi_ring_capacity(
+            &self.bundle.mimi_state_manifest,
+            self.bundle.mimi_ring_axis,
+        )?;
+        let batch = state::max_exact_batch(capacity);
+        let mut pcm = vec![0.0f32; num_frames * spf];
+        let mut mimi_states = state::init_states(&self.bundle.mimi_state_manifest);
+        for range in state::batches(num_frames, batch) {
+            let n = range.end - range.start;
+            let part: Vec<f32> = latents[range.start * dim..range.end * dim].to_vec();
+            let mut inputs: Vec<(String, DynTensor)> = Vec::new();
+            inputs.push((
+                "latent".into(),
+                Tensor::from_array(([1usize, n, dim], part)).map_err(err)?.upcast(),
+            ));
+            state::bind_state_inputs(
+                &self.bundle.mimi_state_manifest,
+                &mimi_states,
+                &mut inputs,
+            )?;
+            let outputs = self
+                .mimi_decoder
+                .run(inputs)
+                .map_err(err)?;
+            let value = outputs
+                .get("audio_frame")
+                .ok_or("mimi_decoder did not return 'audio_frame'")?;
+            let tensor = value
+                .view()
+                .downcast::<DynTensorValueType>()
+                .map_err(|e| format!("audio_frame: {e}"))?;
+            let (_, data) = tensor.try_extract_tensor::<f32>().map_err(|e| format!("{e}"))?;
+            pcm[range.start * spf..range.end * spf].copy_from_slice(data);
+            state::update_states_from_result(
+                &self.bundle.mimi_state_manifest,
+                &outputs,
+                &mut mimi_states,
+            )?;
+        }
+        Ok(pcm)
+    }
+
+    /// A voice's embedding: its shared latent Ãƒâ€” the speaker projection.
+    fn voice_embedding(&self, voice_key: &str) -> Result<Vec<f32>, String> {
+        if let Some(hit) = self.voice_embeddings.lock().unwrap().get(voice_key) {
+            return Ok(hit.clone());
+        }
+        let loc = voices::latent_location(voice_key)
+            .ok_or_else(|| format!("no shared latent for voice '{voice_key}'"))?;
+        use std::io::{Read, Seek, SeekFrom};
+        let mut reader = std::io::BufReader::new(
+            std::fs::File::open(&self.latents_path)
+                .map_err(|e| format!("{}: {e}", self.latents_path.display()))?,
+        );
+        reader.seek(SeekFrom::Start(loc.offset)).map_err(|e| e.to_string())?;
+        let mut buf = vec![0u8; loc.frames * voices::LATENT_DIM * 4];
+        reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+        let mut latent = vec![0.0f32; loc.frames * voices::LATENT_DIM];
+        for (i, chunk) in buf.chunks(4).enumerate() {
+            latent[i] = f32::from_le_bytes(chunk.try_into().unwrap());
+        }
+        let out_dim = self.bundle.conditioning_dim as usize;
+        let embedding = project(&latent, &self.speaker_projection, out_dim)?;
+        self.voice_embeddings
+            .lock()
+            .unwrap()
+            .insert(voice_key.to_string(), embedding.clone());
+        Ok(embedding)
+    }
+
+    /// Deterministic gaussian noise (xorshift32 + Box-Muller). Not crypto;
+    /// fine for sampling noise.
+    fn next_gaussian(&self) -> f32 {
+        let mut x = self.rng_state.fetch_add(0x6D2B79F5, Ordering::Relaxed) | 1;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng_state.store(x, Ordering::Relaxed);
+        let u1 = ((x >> 8) as f32 / 16777216.0).max(1e-9);
+        let u2 = ((x >> 8) ^ 0x5F3759DF) as f32 / 16777216.0;
+        let radius = (-2.0 * u1.ln()).sqrt();
+        radius * (2.0 * std::f32::consts::PI * u2).cos()
+    }
+
+    /// Split prepared text into sentence-sized chunks (the Android app's
+    /// outer-chunk discipline: sentence-only splits, oversized sentences
+    /// sub-split by comma then words).
+    fn chunk_text(&self, prepared: &str) -> Vec<String> {
+        let sentences = split_sentences(prepared);
+        let mut chunks: Vec<String> = Vec::new();
+        let mut current = String::new();
+        for sentence in sentences {
+            if sentence.trim().is_empty() {
+                continue;
+            }
+            let candidate = if current.is_empty() {
+                sentence.clone()
+            } else {
+                format!("{current} {sentence}")
+            };
+            let token_count = self.tokenizer.encode(&candidate).len();
+            if token_count <= self.bundle.max_token_per_chunk as usize {
+                current = candidate;
+            } else {
+                if !current.is_empty() {
+                    chunks.push(std::mem::take(&mut current));
+                }
+                chunks.extend(self.subsplit(&sentence));
+            }
+        }
+        if !current.is_empty() {
+            chunks.push(current);
+        }
+        chunks
+    }
+
+    fn subsplit(&self, sentence: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut current = String::new();
+        for part in sentence.split([',', ';', ':']) {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let candidate = if current.is_empty() {
+                part.to_string()
+            } else {
+                format!("{current}, {part}")
+            };
+            if self.tokenizer.encode(&candidate).len() <= self.bundle.max_token_per_chunk as usize
+            {
+                current = candidate;
+            } else {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+                out.extend(self.split_long_word(part));
+            }
+        }
+        if !current.is_empty() {
+            out.push(current);
+        }
+        out
+    }
+
+    fn split_long_word(&self, word: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut current = String::new();
+        for ch in word.chars() {
+            let candidate = format!("{current}{ch}");
+            if self.tokenizer.encode(&candidate).len() <= self.bundle.max_token_per_chunk as usize
+            {
+                current = candidate;
+            } else {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+                current = ch.to_string();
+            }
+        }
+        if !current.is_empty() {
+            out.push(current);
+        }
+        out
+    }
+}
+
+fn err(e: ort::Error) -> String {
+    format!("{e}")
+}
+
+fn has_encoder_file(engine_dir: &Path) -> bool {
+    std::fs::read_dir(engine_dir)
+        .map(|entries| {
+            entries.filter_map(|e| e.ok()).any(|e| {
+                e.path()
+                    .extension()
+                    .is_some_and(|ext| ext == "onnx")
+                    && e.file_name().to_string_lossy().contains("encoder")
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn make_session(env: &Environment, engine_dir: &Path, file: &str, threads: usize) -> Result<Session, String> {
+    let path = engine_dir.join(file);
+    Session::builder(env)
+        .map_err(|e| format!("{e}"))?
+        .with_intra_threads(threads)
+        .map_err(|e| format!("{e}"))?
+        // ORT's default is spin-wait ON; for the many short autoregressive
+        // runs of this engine it burns cores between frames without adding
+        // throughput. The Android engine disables it too (PocketEngine.kt).
+        .with_intra_op_spinning(false)
+        .map_err(|e| format!("{e}"))?
+        .with_optimization_level(GraphOptimizationLevel::All)
+        .map_err(|e| format!("{e}"))?
+        .commit_from_file(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Physical core count via GetLogicalProcessorInformationEx (walks records,
+/// counting PROCESSOR_CORE relationship entries so SMT siblings collapse to
+/// one core). `None` when the API is unavailable or reports nothing sane;
+/// callers fall back to available_parallelism.
+fn physical_cores() -> Option<usize> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLogicalProcessorInformationEx(rel: u32, buf: *mut u8, len: *mut u32) -> i32;
+    }
+    const REL_ALL: u32 = 0;
+    const REL_PROCESSOR_CORE: u32 = 5;
+    // Each record: Relationship(u32) + Reserved/Size(u32) + payload. Walk by
+    // the Size field that follows the relationship tag.
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut len = buf.len() as u32;
+    if unsafe { GetLogicalProcessorInformationEx(REL_ALL, buf.as_mut_ptr(), &mut len) } == 0 {
+        if len == 0 {
+            return None;
+        }
+        buf = vec![0u8; len as usize];
+        if unsafe { GetLogicalProcessorInformationEx(REL_ALL, buf.as_mut_ptr(), &mut len) } == 0 {
+            return None;
+        }
+    }
+    let mut cores = 0usize;
+    let mut off = 0usize;
+    while off + 8 <= len as usize {
+        let relationship = u32::from_le_bytes(buf[off..off + 4].try_into().ok()?);
+        let size = u32::from_le_bytes(buf[off + 4..off + 8].try_into().ok()?) as usize;
+        if size < 8 {
+            return None; // malformed record list
+        }
+        if relationship == REL_PROCESSOR_CORE {
+            cores += 1;
+        }
+        off += size;
+    }
+    if cores == 0 {
+        None
+    } else {
+        Some(cores)
+    }
+}
+
+/// `[frames, out]`: the latent (`[frames, 32]`) times the projection
+/// (`[32, out]`), both row-major.
+fn project(z: &[f32], w: &[f32], out: usize) -> Result<Vec<f32>, String> {
+    if !z.len().is_multiple_of(voices::LATENT_DIM) || w.len() != voices::LATENT_DIM * out {
+        return Err(format!(
+            "latent {} / projection {} don't fit {} Ãƒâ€” {out}",
+            z.len(),
+            w.len(),
+            voices::LATENT_DIM
+        ));
+    }
+    let frames = z.len() / voices::LATENT_DIM;
+    let mut e = vec![0.0f32; frames * out];
+    for f in 0..frames {
+        for k in 0..voices::LATENT_DIM {
+            let a = z[f * voices::LATENT_DIM + k];
+            for j in 0..out {
+                e[f * out + j] += a * w[k * out + j];
+            }
+        }
+    }
+    Ok(e)
+}
+
+/// Estimate a generous safety cap on generated frames: speech Ã¢â€°Ë† 1 frame per
+/// 3-character token, padded by 2 seconds.
+fn estimate_max_frames(bundle: &PocketBundle, num_tokens: usize) -> usize {
+    let seconds = num_tokens as f64 / 3.0 + 2.0;
+    let frames = (seconds * bundle.frame_rate).ceil() as usize;
+    frames.clamp(1, MAX_FRAMES_HARD_CAP)
+}
+
+/// Frames after the EOS crossing: the bundle's recommendation, else 3 for a
+/// Ã¢â€°Â¤4-word input else 1, plus 2 for safety (Python ground truth).
+fn frames_after_eos(bundle: &PocketBundle, original_text: &str) -> usize {
+    if let Some(recommended) = bundle.model_recommended_frames_after_eos {
+        return (recommended + 2) as usize;
+    }
+    let word_count = original_text.split_whitespace().count();
+    let base = if word_count <= 4 { 3 } else { 1 };
+    base + 2
+}
+
+/// Raised-cosine fade-out over the last `n` samples, in place (#223).
+fn fade_out_tail(pcm: &mut [f32], n: usize) {
+    let len = n.min(pcm.len());
+    if len == 0 {
+        return;
+    }
+    let start = pcm.len() - len;
+    for i in 0..len {
+        let factor = 0.5 + 0.5 * (std::f32::consts::PI * (i + 1) as f32 / len as f32).cos();
+        pcm[start + i] *= factor;
+    }
+}
+
+/// Limited samples Ã¢â€ â€™ PCM16, truncating; NaN becomes 0.
+fn pcm_f32_to_pcm16(samples: &[f32]) -> Vec<i16> {
+    samples
+        .iter()
+        .map(|&s| {
+            let clamped = s.clamp(-1.0, 1.0);
+            (clamped * 32767.0) as i16
+        })
+        .collect()
+}
+
+/// Sentence boundary: `.`, `!`, or `?` followed by whitespace (plus the CJK
+/// enders, harmless for Spanish).
+fn split_sentences(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        current.push(chars[i]);
+        if matches!(chars[i], '.' | '!' | '?' | '\u{3002}' | '\u{FF01}' | '\u{FF1F}') {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                current.push(chars[j]);
+                j += 1;
+            }
+            out.push(current.trim().to_string());
+            current.clear();
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    if !current.trim().is_empty() {
+        out.push(current.trim().to_string());
+    }
+    out
+}
+
+#[allow(dead_code)]
+fn unused(_: Arc<Mutex<PocketStates>>, _: DynValue) {}

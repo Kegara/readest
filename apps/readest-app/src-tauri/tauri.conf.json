@@ -1,8 +1,8 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "Readest",
+  "productName": "Readest Marmalade",
   "mainBinaryName": "readest",
-  "identifier": "com.bilingify.readest",
+  "identifier": "com.kegara.readest.marmalade",
   "version": "../package.json",
   "build": {
     "frontendDist": "../out",
@@ -51,7 +51,11 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "resources": [],
+    "resources": {
+      "marmalade/onnxruntime.dll": "onnxruntime.dll",
+      "marmalade/latents.bin": "latents.bin",
+      "marmalade/engines/pocket-tts-es/**/*": "engines/pocket-tts-es/"
+    },
     "windows": {
       "webviewInstallMode": {
         "type": "embedBootstrapper"
@@ -194,7 +198,7 @@
         "rank": "Owner"
       }
     ],
-    "createUpdaterArtifacts": true
+    "createUpdaterArtifacts": false
   },
   "plugins": {
     "fs": {
@@ -237,15 +241,15 @@
           "appLink": true
         },
         {
-          "scheme": ["readest"],
+          "scheme": ["readest-marmalade"],
           "appLink": false
         },
         {
-          "scheme": ["readest-onedrive"],
+          "scheme": ["readest-marmalade-onedrive"],
           "appLink": false
         },
         {
-          "scheme": ["readest-dropbox"],
+          "scheme": ["readest-marmalade-dropbox"],
           "appLink": false
         },
         {
@@ -255,10 +259,10 @@
       ],
       "desktop": {
         "schemes": [
-          "readest",
-          "readest-onedrive",
-          "readest-dropbox",
-          "opds",
+          "readest-marmalade",
+          "readest-marmalade-onedrive",
+          "readest-marmalade-dropbox",
+          "opds-marmalade",
           "com.googleusercontent.apps.209390247301-ctpmep68ppfa56r1b8tr35e4qi4p60kq"
         ]
       }

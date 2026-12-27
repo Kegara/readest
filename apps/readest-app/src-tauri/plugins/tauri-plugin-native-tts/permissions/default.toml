@@ -25,4 +25,8 @@ permissions = [
   "allow-request-permissions",
   "allow-checkPermissions",
   "allow-requestPermissions",
+  "allow-marmalade-list-engines",
+  "allow-marmalade-list-voices",
+  "allow-marmalade-speak",
+  "allow-marmalade-cancel",
 ]

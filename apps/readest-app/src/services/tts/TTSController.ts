@@ -50,6 +50,7 @@ import { createBookTTSCacheStore } from './providers/bookCacheStore';
 import { CachingProvider, type SectionMark } from './providers/cache';
 import { ReadestVoiceProvider } from './providers/readest';
 import { OpenAICompatibleSpeechProvider } from './providers/openaiCompatible';
+import { MarmaladeSpeechProvider } from './providers/marmalade';
 import type { CustomTTSService } from '@/types/customTTS';
 import { getSignedInToken, isCustomTTSAllowed } from '@/utils/access';
 import { SectionTimeline, TimelineSentence } from './SectionTimeline';
@@ -191,9 +192,13 @@ const isSameRange = (a: Range, b: Range) =>
 // engine must not hold up the others, the player sheet, or the next start.
 const ENGINE_INIT_TIMEOUT_MS = 15_000;
 
-const withinEngineTimeout = <T>(work: Promise<T>, fallback: T): Promise<T> =>
+const withinEngineTimeout = <T>(
+  work: Promise<T>,
+  fallback: T,
+  timeoutMs = ENGINE_INIT_TIMEOUT_MS,
+): Promise<T> =>
   new Promise<T>((resolve) => {
-    const timer = setTimeout(() => resolve(fallback), ENGINE_INIT_TIMEOUT_MS);
+    const timer = setTimeout(() => resolve(fallback), timeoutMs);
     work.then(
       (value) => {
         clearTimeout(timer);
@@ -444,11 +449,15 @@ export class TTSController extends EventTarget {
   // of store imports.
   #customTTSServices: () => CustomTTSService[] = () => [];
   ttsNativeClient: TTSClient | null = null;
+  // Marmalade TTS: fully local ONNX synthesis, Windows only. Like Readest
+  // Voice, never the default engine — only chosen by picking one of its voices.
+  ttsMarmaladeClient: BufferedTTSClient | null = null;
   ttsMediaOverlayClient: MediaOverlayClient;
   ttsWebVoices: TTSVoice[] = [];
   ttsEdgeVoices: TTSVoice[] = [];
   ttsReadestVoices: TTSVoice[] = [];
   ttsCustomVoices: TTSVoice[] = [];
+  ttsMarmaladeVoices: TTSVoice[] = [];
   ttsNativeVoices: TTSVoice[] = [];
   ttsTargetLang: string = '';
   // The clients whose init succeeded, in priority order.
@@ -494,6 +503,14 @@ export class TTSController extends EventTarget {
     // Android TextToSpeech, iOS AVSpeechSynthesizer, or Linux speech-dispatcher.
     if (appService?.isAndroidApp || appService?.isIOSApp || appService?.isLinuxApp) {
       this.ttsNativeClient = new NativeTTSClient(this);
+    }
+    // Marmalade TTS: local ONNX engines bundled with the installer, Windows only.
+    if (appService?.isWindowsApp) {
+      this.ttsMarmaladeClient = new BufferedTTSClient(
+        new MarmaladeSpeechProvider(),
+        this,
+        appService,
+      );
     }
     this.ttsMediaOverlayClient = new MediaOverlayClient(this, appService);
     this.ttsClient = this.ttsWebClient;
@@ -796,6 +813,12 @@ export class TTSController extends EventTarget {
     const nativeReady = this.ttsNativeClient
       ? withinEngineTimeout(this.ttsNativeClient.init(), false)
       : undefined;
+    // Voice listing loads the ONNX sessions once (seconds on first run, when
+    // the bundle is read and the four sessions initialize), so it gets more
+    // room than a network engine's probe.
+    const marmaladeReady = this.ttsMarmaladeClient
+      ? withinEngineTimeout(this.ttsMarmaladeClient.init(), false, 60_000)
+      : undefined;
     const webReady = withinEngineTimeout(this.ttsWebClient.init(), false);
     if (await edgeReady) {
       availableClients.push(this.ttsEdgeClient);
@@ -816,6 +839,11 @@ export class TTSController extends EventTarget {
     if (customOk) {
       availableClients.push(this.ttsCustomClient);
     }
+    // Marmalade likewise: remembered choice only, never a default engine.
+    const marmaladeOk = marmaladeReady ? await marmaladeReady : false;
+    if (this.ttsMarmaladeClient && marmaladeOk) {
+      availableClients.push(this.ttsMarmaladeClient);
+    }
     this.ttsClient = availableClients[0] || this.ttsWebClient;
     const preferredClientName = TTSUtils.getPreferredClient();
     if (preferredClientName) {
@@ -827,13 +855,19 @@ export class TTSController extends EventTarget {
       }
     }
     // An engine whose init failed or timed out has no voices to list.
-    [this.ttsWebVoices, this.ttsEdgeVoices, this.ttsReadestVoices, this.ttsCustomVoices] =
-      await Promise.all([
-        withinEngineTimeout(this.ttsWebClient.getAllVoices(), []),
-        withinEngineTimeout(this.ttsEdgeClient.getAllVoices(), []),
-        readestOk ? withinEngineTimeout(this.ttsReadestClient.getAllVoices(), []) : [],
-        customOk ? this.ttsCustomClient.getAllVoices() : [],
-      ]);
+    [
+      this.ttsWebVoices,
+      this.ttsEdgeVoices,
+      this.ttsReadestVoices,
+      this.ttsCustomVoices,
+      this.ttsMarmaladeVoices,
+    ] = await Promise.all([
+      withinEngineTimeout(this.ttsWebClient.getAllVoices(), []),
+      withinEngineTimeout(this.ttsEdgeClient.getAllVoices(), []),
+      readestOk ? withinEngineTimeout(this.ttsReadestClient.getAllVoices(), []) : [],
+      customOk ? this.ttsCustomClient.getAllVoices() : [],
+      marmaladeOk ? this.ttsMarmaladeClient!.getAllVoices() : [],
+    ]);
 
     // A book that ships its own narration should be read by its narrator, not
     // synthesized — that is the whole point of having the recording. The
@@ -1592,6 +1626,8 @@ export class TTSController extends EventTarget {
   #downloadClient(): BufferedTTSClient {
     if (this.ttsClient === this.ttsReadestClient) return this.ttsReadestClient;
     if (this.ttsClient === this.ttsCustomClient) return this.ttsCustomClient;
+    if (this.ttsMarmaladeClient && this.ttsClient === this.ttsMarmaladeClient)
+      return this.ttsMarmaladeClient;
     return this.ttsEdgeClient;
   }
 
@@ -1942,6 +1978,7 @@ export class TTSController extends EventTarget {
     this.ttsEdgeClient.setSentenceGap(sec);
     this.ttsReadestClient.setSentenceGap(sec);
     this.ttsCustomClient.setSentenceGap(sec);
+    this.ttsMarmaladeClient?.setSentenceGap(sec);
   }
 
   // Paragraph-to-paragraph gap of every synthesized voice, in wall-clock
@@ -1954,6 +1991,7 @@ export class TTSController extends EventTarget {
     this.ttsEdgeClient.setParagraphGap(sec);
     this.ttsReadestClient.setParagraphGap(sec);
     this.ttsCustomClient.setParagraphGap(sec);
+    this.ttsMarmaladeClient?.setParagraphGap(sec);
   }
 
   // Abortable delay inserted before auto-advancing to the next paragraph.
@@ -3385,7 +3423,8 @@ export class TTSController extends EventTarget {
     };
     if (
       (this.ttsClient === this.ttsReadestClient && !speaks(this.ttsReadestVoices)) ||
-      (this.ttsClient === this.ttsCustomClient && !speaks(this.ttsCustomVoices))
+      (this.ttsClient === this.ttsCustomClient && !speaks(this.ttsCustomVoices)) ||
+      (this.ttsClient === this.ttsMarmaladeClient && !speaks(this.ttsMarmaladeVoices))
     ) {
       this.ttsClient = this.ttsEdgeClient.initialized ? this.ttsEdgeClient : this.ttsWebClient;
     }
@@ -3396,6 +3435,7 @@ export class TTSController extends EventTarget {
     if (this.ttsEdgeClient.initialized) this.ttsEdgeClient.setPrimaryLang(lang);
     if (this.ttsReadestClient.initialized) this.ttsReadestClient.setPrimaryLang(lang);
     if (this.ttsCustomClient.initialized) this.ttsCustomClient.setPrimaryLang(lang);
+    if (this.ttsMarmaladeClient?.initialized) this.ttsMarmaladeClient.setPrimaryLang(lang);
     if (this.ttsWebClient.initialized) this.ttsWebClient.setPrimaryLang(lang);
     if (this.ttsNativeClient?.initialized) this.ttsNativeClient?.setPrimaryLang(lang);
     if (this.ttsMediaOverlayClient.initialized) this.ttsMediaOverlayClient.setPrimaryLang(lang);
@@ -3445,12 +3485,22 @@ export class TTSController extends EventTarget {
     const voicesGroups = [
       ...narrationVoices,
       ...ttsCustomVoices,
+      // Local ONNX engines sit with the other self-contained providers, ahead
+      // of the network-backed ones. Hidden when unavailable (no installed bundle).
+      ...(this.ttsMarmaladeClient?.initialized ? await this.#marmaladeGroups(lang) : []),
       ...ttsReadestVoices,
       ...ttsEdgeVoices,
       ...ttsNativeVoices,
       ...ttsWebVoices,
     ];
     return voicesGroups;
+  }
+
+  // The Marmalade client's voice groups for a language, empty when it offers
+  // none (its languages are per installed engine bundle).
+  async #marmaladeGroups(lang: string) {
+    const groups = await this.ttsMarmaladeClient!.getVoices(lang);
+    return groups.filter((group) => group.voices.length > 0);
   }
 
   async setVoice(voiceId: string, lang: string) {
@@ -3487,6 +3537,10 @@ export class TTSController extends EventTarget {
       voiceId !== '' &&
       this.ttsCustomClient.initialized &&
       this.ttsCustomVoices.some((voice) => voice.id === voiceId);
+    const useMarmaladeTTS =
+      voiceId !== '' &&
+      !!this.ttsMarmaladeClient?.initialized &&
+      this.ttsMarmaladeVoices.some((voice) => voice.id === voiceId);
     const useReadestTTS =
       voiceId !== '' &&
       this.ttsReadestClient.initialized &&
@@ -3499,6 +3553,9 @@ export class TTSController extends EventTarget {
     );
     if (useCustomTTS) {
       this.ttsClient = this.ttsCustomClient;
+      await this.ttsClient.setRate(this.ttsRate);
+    } else if (useMarmaladeTTS && this.ttsMarmaladeClient) {
+      this.ttsClient = this.ttsMarmaladeClient;
       await this.ttsClient.setRate(this.ttsRate);
     } else if (useReadestTTS) {
       this.ttsClient = this.ttsReadestClient;
@@ -3997,6 +4054,9 @@ export class TTSController extends EventTarget {
     }
     if (this.ttsCustomClient.initialized) {
       await this.ttsCustomClient.shutdown();
+    }
+    if (this.ttsMarmaladeClient?.initialized) {
+      await this.ttsMarmaladeClient.shutdown();
     }
     if (this.ttsNativeClient?.initialized) {
       await this.ttsNativeClient.shutdown();

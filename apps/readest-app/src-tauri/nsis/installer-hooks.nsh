@@ -5,7 +5,10 @@
 !include "LogicLib.nsh"
 
 ; CLSID for Readest Thumbnail Provider
-!define CLSID_READEST_THUMBNAIL "{A1B2C3D4-E5F6-7890-ABCD-EF1234567890}"
+; Fork-specific GUID: the original Readest registers its own CLSID under the
+; same HKCR keys; sharing one would make the two installations fight over the
+; thumbnail/preview handlers and one uninstaller would break the other.
+!define CLSID_READEST_THUMBNAIL "{B7E4F2A9-5C31-4D8E-9A6F-2E8D1C4B9053}"
 
 ; IThumbnailProvider Shell Extension Handler GUID
 !define SHELL_THUMBNAIL_HANDLER "{e357fccd-a995-4576-b01f-234630154e96}"
@@ -55,7 +58,7 @@
     !insertmacro REMOVE_THUMBNAIL SHCTX "${EXT}"
     !insertmacro REMOVE_THUMBNAIL HKCU "${EXT}"
     Push $0
-    ReadRegDWORD $0 HKCU "Software\Readest" "ExplorerThumbnails"
+    ReadRegDWORD $0 HKCU "Software\ReadestMarmalade" "ExplorerThumbnails"
     ${If} $0 == 1
         ReadRegStr $0 HKCR "${EXT}\ShellEx\${SHELL_THUMBNAIL_HANDLER}" ""
         ${If} $0 == ""
@@ -107,15 +110,15 @@
         ${EndIf}
     ${EndIf}
     Pop $0
-    WriteRegStr SHCTX "Software\Classes\Readest.${EXT}" "" "${DESCRIPTION}"
-    WriteRegStr SHCTX "Software\Classes\Readest.${EXT}\DefaultIcon" "" "$INSTDIR\${MAINBINARYNAME}.exe,0"
-    WriteRegStr SHCTX "Software\Classes\Readest.${EXT}\shell\open\command" "" '"$INSTDIR\${MAINBINARYNAME}.exe" "%1"'
-    WriteRegStr SHCTX "Software\Classes\.${EXT}\OpenWithProgids" "Readest.${EXT}" ""
+    WriteRegStr SHCTX "Software\Classes\ReadestMarmalade.${EXT}" "" "${DESCRIPTION}"
+    WriteRegStr SHCTX "Software\Classes\ReadestMarmalade.${EXT}\DefaultIcon" "" "$INSTDIR\${MAINBINARYNAME}.exe,0"
+    WriteRegStr SHCTX "Software\Classes\ReadestMarmalade.${EXT}\shell\open\command" "" '"$INSTDIR\${MAINBINARYNAME}.exe" "%1"'
+    WriteRegStr SHCTX "Software\Classes\.${EXT}\OpenWithProgids" "ReadestMarmalade.${EXT}" ""
 !macroend
 
 !macro UNREGISTER_OPEN_WITH EXT CLASS
-    DeleteRegValue SHCTX "Software\Classes\.${EXT}\OpenWithProgids" "Readest.${EXT}"
-    DeleteRegKey SHCTX "Software\Classes\Readest.${EXT}"
+    DeleteRegValue SHCTX "Software\Classes\.${EXT}\OpenWithProgids" "ReadestMarmalade.${EXT}"
+    DeleteRegKey SHCTX "Software\Classes\ReadestMarmalade.${EXT}"
     Push $0
     ReadRegStr $0 SHCTX "Software\Classes\${CLASS}\shell\open\command" ""
     ${If} $0 == '$INSTDIR\${MAINBINARYNAME}.exe "%1"'
@@ -134,7 +137,7 @@
     ; regsvr32 may fail silently if DLL can't find dependencies
 
     ; Register CLSID with full DLL path
-    WriteRegStr HKCR "CLSID\${CLSID_READEST_THUMBNAIL}" "" "Readest Thumbnail Provider"
+    WriteRegStr HKCR "CLSID\${CLSID_READEST_THUMBNAIL}" "" "Readest Marmalade Thumbnail Provider"
     WriteRegStr HKCR "CLSID\${CLSID_READEST_THUMBNAIL}\InprocServer32" "" "$INSTDIR\readest_thumbnail.dll"
     WriteRegStr HKCR "CLSID\${CLSID_READEST_THUMBNAIL}\InprocServer32" "ThreadingModel" "Apartment"
 
@@ -144,8 +147,8 @@
 
     ; The same class is the preview handler, hosted by prevhost.exe
     WriteRegStr HKCR "CLSID\${CLSID_READEST_THUMBNAIL}" "AppID" "${APPID_PREVHOST}"
-    WriteRegStr HKCR "CLSID\${CLSID_READEST_THUMBNAIL}" "DisplayName" "Readest Preview Handler"
-    WriteRegStr SHCTX "${PREVIEW_HANDLERS_KEY}" "${CLSID_READEST_THUMBNAIL}" "Readest Preview Handler"
+    WriteRegStr HKCR "CLSID\${CLSID_READEST_THUMBNAIL}" "DisplayName" "Readest Marmalade Preview Handler"
+    WriteRegStr SHCTX "${PREVIEW_HANDLERS_KEY}" "${CLSID_READEST_THUMBNAIL}" "Readest Marmalade Preview Handler"
 
     ; Register the handlers directly on each extension (this is what Windows Shell uses)
     !insertmacro REGISTER_EXT ".epub"

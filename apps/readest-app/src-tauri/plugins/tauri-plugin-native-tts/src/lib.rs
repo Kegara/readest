@@ -4,6 +4,8 @@ use tauri::{
 };
 
 pub use models::*;
+#[cfg(target_os = "windows")]
+pub use windows::models::*;
 
 #[cfg(desktop)]
 mod desktop;
@@ -15,6 +17,8 @@ mod mobile;
 mod now_playing;
 #[cfg(target_os = "linux")]
 mod speech_dispatcher;
+#[cfg(target_os = "windows")]
+pub mod windows;
 
 mod commands;
 mod error;
@@ -42,6 +46,7 @@ impl<R: Runtime, T: Manager<R>> crate::NativeTtsExt<R> for T {
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     // register_listener/remove_listener are Rust commands only on desktop; on
     // mobile they must fall through to the native plugin.
+    #[cfg(not(target_os = "windows"))]
     macro_rules! handler {
         ($($extra:path),*) => {
             tauri::generate_handler![
@@ -65,6 +70,42 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
         };
     }
     let builder = Builder::new("native-tts");
+    // One invoke_handler per plugin: later calls REPLACE earlier ones, so on
+    // Windows every existing command rides in the same generate_handler! as
+    // the Marmalade commands instead of a second registration.
+    #[cfg(target_os = "windows")]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        commands::init,
+        commands::speak,
+        commands::stop,
+        commands::pause,
+        commands::resume,
+        commands::set_rate,
+        commands::set_pitch,
+        commands::set_voice,
+        commands::get_all_voices,
+        commands::set_media_session_active,
+        commands::update_media_session_state,
+        commands::update_media_session_metadata,
+        commands::update_media_library,
+        commands::update_carplay_state,
+        commands::take_cold_playback,
+        commands::playout_enqueue,
+        commands::playout_position,
+        commands::playout_control,
+        commands::register_listener,
+        commands::remove_listener,
+        windows::commands::marmalade_list_engines,
+        windows::commands::marmalade_list_voices,
+        windows::commands::marmalade_speak,
+        windows::commands::marmalade_cancel
+    ]);
+    #[cfg(all(desktop, not(any(target_os = "windows", target_os = "linux"))))]
+    let builder = builder.invoke_handler(handler!(
+        commands::playout_control,
+        commands::register_listener,
+        commands::remove_listener
+    ));
     #[cfg(target_os = "linux")]
     let builder = builder.invoke_handler({
         let fallback: fn(tauri::ipc::Invoke<R>) -> bool =
@@ -78,12 +119,6 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             }
         }
     });
-    #[cfg(all(desktop, not(target_os = "linux")))]
-    let builder = builder.invoke_handler(handler!(
-        commands::playout_control,
-        commands::register_listener,
-        commands::remove_listener
-    ));
     #[cfg(mobile)]
     let builder = builder.invoke_handler(handler!(commands::playout_control));
     builder

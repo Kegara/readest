@@ -9,6 +9,7 @@ import {
   OpenAICompatibleSpeechProvider,
 } from './providers/openaiCompatible';
 import { fetchReadestVoicePreview } from './providers/readest';
+import { MarmaladeSpeechProvider, MARMALADE_TTS_ENGINE } from './providers/marmalade';
 import { getSpokenText } from './spokenText';
 import { asTTSController, ttsSessionManager } from './TTSSessionManager';
 
@@ -36,6 +37,7 @@ const PREVIEW_ENGINES = new Set([
   EDGE_TTS_ENGINE,
   READEST_TTS_ENGINE,
   CUSTOM_TTS_PROVIDER_ID,
+  MARMALADE_TTS_ENGINE,
   WEB_SPEECH_ENGINE,
   NATIVE_TTS_ENGINE,
 ]);
@@ -207,6 +209,11 @@ export const playVoicePreview = async (
     data = await fetchReadestVoicePreview({ text, voice: voiceId, lang }, signal);
   } else if (engine === CUSTOM_TTS_PROVIDER_ID) {
     const provider = new OpenAICompatibleSpeechProvider(customServices, async () => true);
+    data = (await provider.synthesize({ lang, text, voice: voiceId, pitch: 1 }, signal)).audio;
+  } else if (engine === MARMALADE_TTS_ENGINE) {
+    // Standalone provider instance: previews run outside any reading session,
+    // and synthesis needs no initialization beyond what invoke does per call.
+    const provider = new MarmaladeSpeechProvider();
     data = (await provider.synthesize({ lang, text, voice: voiceId, pitch: 1 }, signal)).audio;
   } else {
     throw new Error(`No preview for ${engine}`);

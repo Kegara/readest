@@ -23,6 +23,10 @@ const COMMANDS: &[&str] = &[
     "request_permissions",
     "checkPermissions",
     "requestPermissions",
+    "marmalade_list_engines",
+    "marmalade_list_voices",
+    "marmalade_speak",
+    "marmalade_cancel",
 ];
 
 fn main() {
