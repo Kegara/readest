@@ -1,4 +1,4 @@
-import { NativeAudioPlayer } from './NativeAudioPlayer';
+﻿import { NativeAudioPlayer } from './NativeAudioPlayer';
 import { TTSClient, TTSCapabilities, TTSMessageEvent } from './TTSClient';
 import { TTSWordBoundary } from '@/libs/edgeTTS';
 import { MULTILINGUAL_LANG, TTSGranularity, TTSMark, TTSVoice } from './types';
@@ -31,7 +31,7 @@ import {
 import { TTSAudioBuffer, WebAudioPlayer, WebAudioPlayerEvent } from './WebAudioPlayer';
 
 // The generic buffered TTS client: one SpeechProvider synthesizes compressed
-// audio + word boundaries, and everything engine-independent lives here —
+// audio + word boundaries, and everything engine-independent lives here â€”
 // the scheduler with backpressure, decode/trim/time-stretch (web path), native raw
 // playout (iOS), word tracking against the player's media clock, preload,
 // and duration bookkeeping. A new engine is just a new SpeechProvider.
@@ -40,7 +40,7 @@ import { TTSAudioBuffer, WebAudioPlayer, WebAudioPlayerEvent } from './WebAudioP
 // silence -> time-stretch (Sonic) to the playback rate -> schedule gaplessly on
 // the shared AudioContext. Marks are dispatched when a chunk becomes AUDIBLE
 // (player chunk-start events ride source onended, which keeps working with
-// the screen off), not when it is fetched — schedule-ahead would otherwise
+// the screen off), not when it is fetched â€” schedule-ahead would otherwise
 // run foliate's mark cursor ahead of the voice and break prev/next/resume.
 
 export { DEFAULT_SENTENCE_GAP_SEC };
@@ -64,7 +64,7 @@ const MAX_PREPARED_CHUNKS = 8;
 
 // Adaptive lookahead for streaming providers (Marmalade TTS): the producer
 // keeps this many seconds of audio ready-but-unheard before playback asks for
-// it. The target is NOT a fixed cap — it adapts to how much synthesis time
+// it. The target is NOT a fixed cap â€” it adapts to how much synthesis time
 // each played second actually costs (measured as generation seconds per audio
 // second), growing when the margin shrinks and relaxing when generation runs
 // far ahead, within sane memory/generation bounds. Bounds in playable seconds:
@@ -167,7 +167,7 @@ export class BufferedTTSClient implements TTSClient {
 
   // iOS plays natively (app-process AVPlayer): audio in the app's own audio
   // session makes Now Playing, pause-slot retention, AirPods routing, and the
-  // mute switch behave like a music app — the WebAudio path renders in
+  // mute switch behave like a music app â€” the WebAudio path renders in
   // WebKit's GPU process under a session the app cannot own. Everywhere else
   // the gapless time-stretched WebAudio pipeline stays.
   #player: WebAudioPlayer | NativeAudioPlayer;
@@ -560,7 +560,7 @@ export class BufferedTTSClient implements TTSClient {
   //
   // Streaming providers (Marmalade) get an adaptive lookahead: synthesis AND
   // preparation of mark N+1 run while mark N plays, so when the loop reaches
-  // N+1 its audio is already decoded and ready to schedule — the paragraph
+  // N+1 its audio is already decoded and ready to schedule â€” the paragraph
   // boundary no longer waits on generation. Scheduling itself stays strictly
   // in mark order (one consumer), and the buffer target adapts to the measured
   // drain so generation stays ahead without piling up unheard audio. The
@@ -580,8 +580,10 @@ export class BufferedTTSClient implements TTSClient {
       // the NEXT mark: its pieces are decoded and trimmed as they land, ready
       // for the moment the loop reaches that mark.
       const streaming = this.#streamingCapable();
-      let ahead: PreparedMark | null = null;
-      let aheadIndex = -1;
+      // The lookahead slot lives in an object so closures can assign it and
+      // the loop can read the CURRENT value (a plain `let` assigned inside a
+      // closure narrows to never at later reads).
+      const lane: { mark: PreparedMark | null; index: number } = { mark: null, index: -1 };
       for (const [index, mark] of marks.entries()) {
         if (signal.aborted || this.#activeGeneration !== generation) return;
         await this.#prefetchAhead(marks, index, signal);
@@ -600,17 +602,39 @@ export class BufferedTTSClient implements TTSClient {
         };
         if (index === 0) this.#playingParagraphKey = this.#preparedKey(req, rate);
 
-        // Kick off the NEXT mark's synthesis+preparation now, while this mark
-        // plays: the producer runs ahead of the consumer by one mark, and the
-        // buffer target grows when the measured margin shrinks (#2 below).
-        if (streaming && index + 1 < marks.length && (!ahead || aheadIndex < index)) {
-          aheadIndex = index + 1;
-          ahead = this.#prepareAheadMark(marks[index + 1]!, signal, generation);
+        // Kick off the NEXT mark's synthesis+preparation once THIS mark has
+        // proven it is progressing â€” its first audio piece has landed. Before
+        // that, both would fight for the engine's sessions from the first
+        // frame and delay the paragraph about to be heard; after it, the
+        // producer runs ahead of the consumer by one mark while this one
+        // plays. The buffer target grows when the measured margin shrinks.
+        const nextMark = streaming && index + 1 < marks.length ? marks[index + 1]! : null;
+        let startAhead: (() => void) | null = null;
+        if (nextMark && (!lane.mark || lane.index < index)) {
+          let started = false;
+          startAhead = () => {
+            if (started || signal.aborted || this.#activeGeneration !== generation) return;
+            started = true;
+            lane.index = index + 1;
+            lane.mark = this.#prepareAheadMark(nextMark, signal, generation);
+          };
+          // A stall guard: if this mark never produces a piece (tiny sentence
+          // synthesized in one response), the lookahead still starts on its
+          // own, within a few seconds of starting.
+          const stallTimer = setTimeout(startAhead, 4_000);
+          signal.addEventListener('abort', () => clearTimeout(stallTimer), { once: true });
         }
 
         let audio: { data: ArrayBuffer; boundaries: TTSWordBoundary[] } | undefined;
         try {
-          audio = await this.#synthesizeWithRetry(mark.language, mark.text, voiceId, signal);
+          audio = await this.#synthesizeWithRetry(
+            mark.language,
+            mark.text,
+            voiceId,
+            signal,
+            3,
+            startAhead ?? undefined,
+          );
         } catch (error) {
           if (error instanceof SpeechSynthesisFatalError) {
             // Nothing later can succeed either (e.g. the daily quota is used up).
@@ -619,7 +643,7 @@ export class BufferedTTSClient implements TTSClient {
           }
           if (error instanceof SpeechSynthesisPermanentError) {
             // Genuinely unsynthesizable sentence (server returned no audio):
-            // skip it and keep going — a few bad sentences must not stop a
+            // skip it and keep going â€” a few bad sentences must not stop a
             // chapter. These don't count toward the offline stop budget.
             console.warn('No audio data received for:', mark.text);
             queue.push({ kind: 'chunk-skip', markName: mark.name });
@@ -647,7 +671,7 @@ export class BufferedTTSClient implements TTSClient {
         this.#recordDurations(voiceId, mark.text, audio.boundaries);
 
         if (this.#player instanceof NativeAudioPlayer) {
-          // Native playout: no decode/time-stretch here — the raw MP3 goes to the
+          // Native playout: no decode/time-stretch here â€” the raw MP3 goes to the
           // AVPlayer, which stops it at the end of speech and time-stretches at
           // the pitch-preserving native rate. Only the tail is cut, so the file
           // still starts where it always did: word boundaries stay in original
@@ -686,19 +710,19 @@ export class BufferedTTSClient implements TTSClient {
 
         const webPlayer = this.#player;
         let prepared: PreparedChunk;
-        if (streaming && ahead && aheadIndex === index) {
+        if (streaming && lane.mark && lane.index === index) {
           // This mark was prepared ahead while the previous one played: take
           // its ready pieces instead of synthesizing again. A failed or empty
           // lookahead falls back to the audio already in hand, synthesized
-          // the normal way — it never dead-ends the session.
+          // the normal way â€” it never dead-ends the session.
           try {
-            prepared = await ahead.take();
+            prepared = await lane.mark.take();
           } catch (error) {
             console.warn('Lookahead preparation failed for:', mark.text, error);
             prepared = await this.#prepareChunkBuffer(webPlayer, audio.data, rate);
           }
-          ahead = null;
-          aheadIndex = -1;
+          lane.mark = null;
+          lane.index = -1;
         } else {
           try {
             const aheadPrepared = index === 0 ? this.#takePrepared(req, rate) : null;
@@ -734,8 +758,8 @@ export class BufferedTTSClient implements TTSClient {
       }
       // Let any lookahead preparation finish before ending: its audio was
       // produced for this session and dropping it would lose a sentence.
-      if (ahead) {
-        await ahead.settled.catch(() => {});
+      if (lane.mark) {
+        await lane.mark.settled.catch(() => {});
       }
       if (!signal.aborted && this.#activeGeneration === generation) {
         // Fires session-end synchronously when every mark was skipped or the
@@ -760,7 +784,7 @@ export class BufferedTTSClient implements TTSClient {
   // it with chunk callbacks, decode/trim/time-stretch each piece as it lands,
   // and hand the concatenated result to `take`. Failures settle the promise so
   // the main loop falls back to synthesizing the mark itself with its own
-  // retry/skip/stop budgets — the lookahead never dead-ends a session.
+  // retry/skip/stop budgets â€” the lookahead never dead-ends a session.
   #prepareAheadMark(mark: TTSMark, signal: AbortSignal, generation: number): PreparedMark {
     const pieces: Promise<PreparedChunk>[] = [];
     let settle!: { resolve: () => void; reject: (err: unknown) => void };
@@ -837,9 +861,9 @@ export class BufferedTTSClient implements TTSClient {
   }
 
   // Drain accounting: `secondsJustPlayed` leaves the buffer as they become
-  // audible. The adaptive target then reacts to the measured margin — more
+  // audible. The adaptive target then reacts to the measured margin â€” more
   // headroom when generation is close to real-time, less when it runs far
-  // ahead — within the sane bounds above.
+  // ahead â€” within the sane bounds above.
   #drainBuffer(secondsJustPlayed: number): void {
     this.#bufferSecs = Math.max(0, this.#bufferSecs - secondsJustPlayed);
     if (this.#bufferSecs < STREAM_BUFFER_FLOOR_SEC) {
@@ -898,7 +922,7 @@ export class BufferedTTSClient implements TTSClient {
     rate: number,
   ): Promise<PreparedChunk> {
     // decodeAudioData resamples to the context rate (44.1/48kHz on real
-    // devices, not the stream's 24kHz) — all math below must use the decoded
+    // devices, not the stream's 24kHz) â€” all math below must use the decoded
     // buffer's sampleRate.
     const decoded = await player.decode(data);
     const sampleRate = decoded.sampleRate;
@@ -926,7 +950,7 @@ export class BufferedTTSClient implements TTSClient {
     this.#stopWordTracking();
     const controller = this.controller;
     if (!controller) return;
-    // Always hand the words to the controller — with boundaries it highlights
+    // Always hand the words to the controller â€” with boundaries it highlights
     // word-by-word; with none it draws the sentence highlight that was
     // suppressed at mark dispatch (see TTSController.prepareSpeakWords).
     controller.prepareSpeakWords(meta.boundaries.map((boundary) => boundary.text));
@@ -1057,7 +1081,7 @@ export class BufferedTTSClient implements TTSClient {
     return this.provider.getSectionDurations(section, this.#currentVoiceId, ...roleVoices);
   }
 
-  // ── Headless pre-synthesis (TTSDownloader CacheWarmer) ─────────────────
+  // â”€â”€ Headless pre-synthesis (TTSDownloader CacheWarmer) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
   // Whether this client has a persistent cache to download into.
   canDownload(): boolean {
