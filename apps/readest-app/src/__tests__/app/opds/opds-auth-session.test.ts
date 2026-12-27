@@ -30,7 +30,7 @@ const SIGNAL = new AbortController().signal;
 
 /** The provider's answer to an authorize URL: the token on the shared callback. */
 const callbackFor = (authUrl: string, token = 'AT') =>
-  `opds://authorize/#access_token=${token}&token_type=Bearer&state=${new URL(authUrl).searchParams.get('state')}`;
+  `opds-marmalade://authorize/#access_token=${token}&token_type=Bearer&state=${new URL(authUrl).searchParams.get('state')}`;
 
 beforeEach(() => {
   h.openDesktopAuthSession.mockReset();
@@ -46,8 +46,8 @@ describe('signInToOPDSCatalog', () => {
     const { signal } = new AbortController();
     expect(await signInToOPDSCatalog(DOC, signal)).toBe('AT');
     const [authUrl, redirectUri, , abort] = h.openDesktopAuthSession.mock.calls[0]!;
-    expect(new URL(authUrl).searchParams.get('redirect_uri')).toBe('opds://authorize/');
-    expect(redirectUri).toBe('opds://authorize/');
+    expect(new URL(authUrl).searchParams.get('redirect_uri')).toBe('opds-marmalade://authorize/');
+    expect(redirectUri).toBe('opds-marmalade://authorize/');
     // Leaving the sign-in ends the wait for its browser.
     expect(abort).toBe(signal);
   });
@@ -59,7 +59,7 @@ describe('signInToOPDSCatalog', () => {
     }));
 
     expect(await signInToOPDSCatalog(DOC, SIGNAL)).toBe('AT');
-    expect(h.authWithCustomTab.mock.calls[0]![0].callbackUrl).toBe('opds://authorize/');
+    expect(h.authWithCustomTab.mock.calls[0]![0].callbackUrl).toBe('opds-marmalade://authorize/');
   });
 
   it('signs in through a web authentication session on iOS', async () => {

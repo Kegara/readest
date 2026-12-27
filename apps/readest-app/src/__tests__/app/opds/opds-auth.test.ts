@@ -137,7 +137,7 @@ describe('buildOPDSAuthorizeURL', () => {
       id: 'https://library.ebooks.com',
       client_id: 'http://opds-spec.org/auth/client',
       response_type: 'token',
-      redirect_uri: 'opds://authorize/',
+      redirect_uri: 'opds-marmalade://authorize/',
       state: 'STATE',
     });
   });
@@ -154,22 +154,26 @@ describe('parseOPDSAuthCallback', () => {
 
   it('takes the token from the fragment, as OAuth sends it', () => {
     const callback =
-      'opds://authorize/#access_token=AT&token_type=Bearer&expires_in=3600&state=STATE';
+      'opds-marmalade://authorize/#access_token=AT&token_type=Bearer&expires_in=3600&state=STATE';
     expect(parseOPDSAuthCallback(callback, 'STATE', doc())).toBe('AT');
   });
 
   it('takes the token from the query, as the OPDS spec shows it', () => {
-    const callback = `opds://authorize/?id=${encodeURIComponent('https://library.ebooks.com')}&access_token=AT&token_type=bearer&state=STATE`;
+    const callback = `opds-marmalade://authorize/?id=${encodeURIComponent('https://library.ebooks.com')}&access_token=AT&token_type=bearer&state=STATE`;
     expect(parseOPDSAuthCallback(callback, 'STATE', doc())).toBe('AT');
   });
 
   it('rejects a callback for another sign-in or another catalog', () => {
     expect(() =>
-      parseOPDSAuthCallback('opds://authorize/#access_token=AT&state=OTHER', 'STATE', doc()),
+      parseOPDSAuthCallback(
+        'opds-marmalade://authorize/#access_token=AT&state=OTHER',
+        'STATE',
+        doc(),
+      ),
     ).toThrow(/another sign-in/);
     expect(() =>
       parseOPDSAuthCallback(
-        'opds://authorize/#access_token=AT&state=STATE&id=https%3A%2F%2Fevil.example',
+        'opds-marmalade://authorize/#access_token=AT&state=STATE&id=https%3A%2F%2Fevil.example',
         'STATE',
         doc(),
       ),
@@ -179,7 +183,7 @@ describe('parseOPDSAuthCallback', () => {
   it("surfaces the provider's error", () => {
     expect(() =>
       parseOPDSAuthCallback(
-        'opds://authorize/#error=access_denied&error_description=Denied&state=STATE',
+        'opds-marmalade://authorize/#error=access_denied&error_description=Denied&state=STATE',
         'STATE',
         doc(),
       ),
@@ -187,12 +191,12 @@ describe('parseOPDSAuthCallback', () => {
   });
 
   it('rejects a callback without a bearer token', () => {
-    expect(() => parseOPDSAuthCallback('opds://authorize/#state=STATE', 'STATE', doc())).toThrow(
-      /no access token/,
-    );
+    expect(() =>
+      parseOPDSAuthCallback('opds-marmalade://authorize/#state=STATE', 'STATE', doc()),
+    ).toThrow(/no access token/);
     expect(() =>
       parseOPDSAuthCallback(
-        'opds://authorize/#access_token=AT&token_type=mac&state=STATE',
+        'opds-marmalade://authorize/#access_token=AT&token_type=mac&state=STATE',
         'STATE',
         doc(),
       ),
@@ -243,8 +247,8 @@ describe('getOPDSCatalogAuth', () => {
 
 describe('isOPDSAuthCallbackUrl', () => {
   it('matches the opds scheme only', () => {
-    expect(isOPDSAuthCallbackUrl('opds://authorize/#access_token=AT')).toBe(true);
-    expect(isOPDSAuthCallbackUrl('OPDS://authorize/')).toBe(true);
+    expect(isOPDSAuthCallbackUrl('opds-marmalade://authorize/#access_token=AT')).toBe(true);
+    expect(isOPDSAuthCallbackUrl('OPDS-MARMALADE://authorize/')).toBe(true);
     expect(isOPDSAuthCallbackUrl('opds-feed://x')).toBe(false);
     expect(isOPDSAuthCallbackUrl('/path/to/opds.epub')).toBe(false);
   });

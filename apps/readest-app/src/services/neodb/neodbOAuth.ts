@@ -21,7 +21,7 @@ type NeoDBClientCredentials = NonNullable<NeoDBSettings['client']>;
 
 const SCOPE = 'read write';
 /** The app's own scheme: Readest already handles `readest://` on every platform. */
-export const NEODB_APP_REDIRECT_URI = 'readest://neodb-auth';
+export const NEODB_APP_REDIRECT_URI = 'readest-marmalade://neodb-auth';
 export const NEODB_WEB_CALLBACK_PATH = '/neodb-callback';
 const PENDING_KEY = 'neodb_web_oauth_pending';
 

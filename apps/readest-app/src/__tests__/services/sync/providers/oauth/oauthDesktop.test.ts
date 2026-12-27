@@ -90,7 +90,11 @@ describe('runDesktopDeepLinkOAuth', () => {
   });
 
   test('ignores another link on a shared scheme until its own redirect arrives', async () => {
-    const config = { ...CONFIG, redirectUri: 'readest://neodb-auth', redirectScheme: 'readest' };
+    const config = {
+      ...CONFIG,
+      redirectUri: 'readest-marmalade://neodb-auth',
+      redirectScheme: 'readest',
+    };
     let onUrl!: (url: string) => void;
     const deps = baseDeps({
       subscribeRedirects: vi.fn(async (cb) => {
@@ -100,8 +104,8 @@ describe('runDesktopDeepLinkOAuth', () => {
       openDefaultBrowser: vi.fn(async (url) => {
         const state = new URL(url).searchParams.get('state');
         queueMicrotask(() => {
-          onUrl('readest://book/abc');
-          onUrl(`readest://neodb-auth?code=CODE&state=${state}`);
+          onUrl('readest-marmalade://book/abc');
+          onUrl(`readest-marmalade://neodb-auth?code=CODE&state=${state}`);
         });
       }),
     });
@@ -151,20 +155,20 @@ describe('openDesktopAuthSession', () => {
       }),
       openDefaultBrowser: vi.fn(async () => {
         queueMicrotask(() => {
-          onUrl('readest://book/abc');
-          onUrl('opds://authorize/#access_token=AT&state=S');
+          onUrl('readest-marmalade://book/abc');
+          onUrl('opds-marmalade://authorize/#access_token=AT&state=S');
         });
       }),
     });
 
     const redirect = await openDesktopAuthSession(
       'https://auth.example/authorize?state=S',
-      'opds://authorize/',
+      'opds-marmalade://authorize/',
       deps,
     );
 
     expect(deps.openDefaultBrowser).toHaveBeenCalledWith('https://auth.example/authorize?state=S');
-    expect(redirect).toBe('opds://authorize/#access_token=AT&state=S');
+    expect(redirect).toBe('opds-marmalade://authorize/#access_token=AT&state=S');
   });
 
   // A redirect that answers another sign-in (an earlier Sign In click's
@@ -178,9 +182,9 @@ describe('openDesktopAuthSession', () => {
       }),
       openDefaultBrowser: vi.fn(async () => {
         queueMicrotask(() => {
-          onUrl('opds://authorize/#access_token=OLD&state=EARLIER');
-          onUrl('opds://authorize/?error=access_denied&state=EARLIER');
-          onUrl('opds://authorize/#access_token=AT&state=S');
+          onUrl('opds-marmalade://authorize/#access_token=OLD&state=EARLIER');
+          onUrl('opds-marmalade://authorize/?error=access_denied&state=EARLIER');
+          onUrl('opds-marmalade://authorize/#access_token=AT&state=S');
         });
       }),
     });
@@ -188,10 +192,10 @@ describe('openDesktopAuthSession', () => {
     expect(
       await openDesktopAuthSession(
         'https://auth.example/authorize?state=S',
-        'opds://authorize/',
+        'opds-marmalade://authorize/',
         deps,
       ),
-    ).toBe('opds://authorize/#access_token=AT&state=S');
+    ).toBe('opds-marmalade://authorize/#access_token=AT&state=S');
   });
 
   // The page abandons a sign-in when it is left or started again.
@@ -205,7 +209,7 @@ describe('openDesktopAuthSession', () => {
 
     const session = openDesktopAuthSession(
       'https://auth.example/authorize',
-      'opds://authorize/',
+      'opds-marmalade://authorize/',
       deps,
       abort.signal,
     );
@@ -229,7 +233,7 @@ describe('openDesktopAuthSession', () => {
 
     const session = openDesktopAuthSession(
       'https://auth.example/authorize',
-      'opds://authorize/',
+      'opds-marmalade://authorize/',
       deps,
       abort.signal,
     );
@@ -250,7 +254,7 @@ describe('openDesktopAuthSession', () => {
     });
 
     await expect(
-      openDesktopAuthSession('https://auth.example/authorize', 'opds://authorize/', deps),
+      openDesktopAuthSession('https://auth.example/authorize', 'opds-marmalade://authorize/', deps),
     ).rejects.toThrow('no browser');
     expect(unlisten).toHaveBeenCalled();
     // The cold-browser fallback would open the page for a sign-in nobody awaits.

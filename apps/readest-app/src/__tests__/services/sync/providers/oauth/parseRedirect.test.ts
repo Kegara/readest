@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { parseRedirect } from '@/services/sync/providers/oauth/parseRedirect';
 
 const REDIRECT_URI = 'com.googleusercontent.apps.cid:/oauthredirect';
-const ONEDRIVE_REDIRECT_URI = 'readest-onedrive://auth';
+const ONEDRIVE_REDIRECT_URI = 'readest-marmalade-onedrive://auth';
 
 describe('parseRedirect', () => {
   test('returns the code when target, state and code are all valid', () => {
@@ -12,7 +12,7 @@ describe('parseRedirect', () => {
   });
 
   test('rejects a URL aimed at a different scheme/path (target guard)', () => {
-    const url = 'readest://auth-callback?code=AUTH_CODE&state=STATE';
+    const url = 'readest-marmalade://auth-callback?code=AUTH_CODE&state=STATE';
     expect(() => parseRedirect(url, 'STATE', REDIRECT_URI)).toThrow(/target mismatch/i);
   });
 
@@ -27,12 +27,12 @@ describe('parseRedirect', () => {
   });
 
   test('rejects a hostless redirect whose path names the authority', () => {
-    const url = 'readest-onedrive:////auth?code=AUTH_CODE&state=STATE';
+    const url = 'readest-marmalade-onedrive:////auth?code=AUTH_CODE&state=STATE';
     expect(() => parseRedirect(url, 'STATE', ONEDRIVE_REDIRECT_URI)).toThrow(/target mismatch/i);
   });
 
   test('rejects a right-scheme but wrong-host redirect', () => {
-    const url = 'readest-onedrive://attacker/?code=SECRET_CODE&state=SECRET_STATE';
+    const url = 'readest-marmalade-onedrive://attacker/?code=SECRET_CODE&state=SECRET_STATE';
     let thrown: unknown;
     try {
       parseRedirect(url, 'STATE', ONEDRIVE_REDIRECT_URI);
@@ -65,7 +65,7 @@ describe('parseRedirect', () => {
 });
 
 // Chromium < 130 (older Android System WebViews) parses non-special schemes such
-// as `readest-onedrive://auth/` as an opaque path: empty host, `//auth/` path.
+// as `readest-marmalade-onedrive://auth/` as an opaque path: empty host, `//auth/` path.
 const RealURL = URL;
 class LegacyOpaqueURL extends RealURL {
   override get host() {
@@ -104,11 +104,11 @@ describe('parseRedirect with an older opaque-path URL parser', () => {
   });
 
   test.each([
-    'readest-onedrive://attacker/?code=AUTH_CODE&state=STATE',
-    'readest-onedrive://auth/other?code=AUTH_CODE&state=STATE',
-    'readest-onedrive://auth//?code=AUTH_CODE&state=STATE',
-    'readest-onedrive://auth:8080/?code=AUTH_CODE&state=STATE',
-    'readest-onedrive://user@auth/?code=AUTH_CODE&state=STATE',
+    'readest-marmalade-onedrive://attacker/?code=AUTH_CODE&state=STATE',
+    'readest-marmalade-onedrive://auth/other?code=AUTH_CODE&state=STATE',
+    'readest-marmalade-onedrive://auth//?code=AUTH_CODE&state=STATE',
+    'readest-marmalade-onedrive://auth:8080/?code=AUTH_CODE&state=STATE',
+    'readest-marmalade-onedrive://user@auth/?code=AUTH_CODE&state=STATE',
   ])('rejects a different routing target: %s', (url) => {
     expect(() => parseRedirect(url, 'STATE', ONEDRIVE_REDIRECT_URI)).toThrow(/target mismatch/i);
   });

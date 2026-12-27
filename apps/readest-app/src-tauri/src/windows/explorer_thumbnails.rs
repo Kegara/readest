@@ -4,12 +4,12 @@ use winreg::{
     RegKey,
 };
 
-const PROVIDER: &str = "{A1B2C3D4-E5F6-7890-ABCD-EF1234567890}";
+const PROVIDER: &str = "{B7E4F2A9-5C31-4D8E-9A6F-2E8D1C4B9053}";
 const THUMBNAIL_HANDLER: &str = "{e357fccd-a995-4576-b01f-234630154e96}";
 const EXTENSIONS: [&str; 9] = [
     "epub", "mobi", "azw", "azw3", "kf8", "fb2", "cbz", "cbr", "pdf",
 ];
-const PREFERENCE_KEY: &str = r"Software\Readest";
+const PREFERENCE_KEY: &str = r"Software\ReadestMarmalade";
 const PREFERENCE_VALUE: &str = "ExplorerThumbnails";
 
 pub(super) fn get_explorer_thumbnails_enabled() -> Result<bool, String> {

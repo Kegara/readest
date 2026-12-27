@@ -14,7 +14,7 @@ export const OPDS_AUTH_DOCUMENT_TYPE = 'application/opds-authentication+json';
 const OAUTH_IMPLICIT = 'http://opds-spec.org/auth/oauth/implicit';
 /** The client id and callback the spec gives every OPDS client (§3.4.2). */
 const OPDS_CLIENT_ID = 'http://opds-spec.org/auth/client';
-export const OPDS_AUTH_CALLBACK = 'opds://authorize/';
+export const OPDS_AUTH_CALLBACK = 'opds-marmalade://authorize/';
 
 export interface OPDSAuthDocument {
   id: string;
@@ -109,7 +109,7 @@ export const parseOPDSAuthCallback = (
 
 /** Readest registers the `opds` scheme only for the sign-in callback. */
 export const isOPDSAuthCallbackUrl = (url: string): boolean =>
-  url.toLowerCase().startsWith('opds:');
+  url.toLowerCase().startsWith('opds-marmalade:');
 
 export const isSameOrigin = (a: string, b: string): boolean => {
   try {

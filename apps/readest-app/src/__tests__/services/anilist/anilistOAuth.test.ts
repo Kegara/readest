@@ -44,7 +44,7 @@ afterEach(() => {
 
 describe('in the apps', () => {
   it.each([
-    ['linux', h.open, (url: string) => approve(url, 'readest://anilist-auth')],
+    ['linux', h.open, (url: string) => approve(url, 'readest-marmalade://anilist-auth')],
     [
       'android',
       h.customTab,
@@ -66,7 +66,9 @@ describe('in the apps', () => {
   });
 
   it('asks AniList for a token as the app registered for them', async () => {
-    h.open.mockImplementation(async (url: string) => approve(url, 'readest://anilist-auth'));
+    h.open.mockImplementation(async (url: string) =>
+      approve(url, 'readest-marmalade://anilist-auth'),
+    );
     await signInToAniList();
     const url = new URL(h.open.mock.calls[0]![0]);
     expect(url.origin + url.pathname).toBe('https://anilist.co/api/v2/oauth/authorize');
@@ -83,7 +85,7 @@ describe('in the apps', () => {
     ['?error=access_denied', 'access_denied'],
     ['#error=access_denied', 'access_denied'],
   ])('takes no token from a redirect with %s', async (tail, message) => {
-    h.open.mockResolvedValue(`readest://anilist-auth${tail}`);
+    h.open.mockResolvedValue(`readest-marmalade://anilist-auth${tail}`);
     await expect(signInToAniList()).rejects.toThrow(message);
   });
 });

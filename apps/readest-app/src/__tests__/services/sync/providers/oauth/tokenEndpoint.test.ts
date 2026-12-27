@@ -56,7 +56,7 @@ describe('tokenEndpoint', () => {
         verifier: 'V',
         clientId: 'cid',
         clientSecret: 'secret',
-        redirectUri: 'readest://neodb-auth',
+        redirectUri: 'readest-marmalade://neodb-auth',
         tokenEndpoint: 'https://neodb.social/oauth/token',
       },
       fetchFn,

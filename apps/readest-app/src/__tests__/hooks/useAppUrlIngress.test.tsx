@@ -44,13 +44,13 @@ afterEach(() => {
 
 test('the answer to an AniList sign-in is neither logged nor opened, a book link is', async () => {
   renderHook(() => useAppUrlIngress());
-  await act(async () => h.open!(['readest://anilist-auth#access_token=secret&state=s']));
+  await act(async () => h.open!(['readest-marmalade://anilist-auth#access_token=secret&state=s']));
   // Windows can relaunch the app with the scheme in another case.
-  await act(async () => h.open!(['Readest://anilist-auth/#access_token=secret&state=s']));
+  await act(async () => h.open!(['Readest-Marmalade://anilist-auth/#access_token=secret&state=s']));
   expect(JSON.stringify(vi.mocked(console.log).mock.calls)).not.toContain('secret');
   expect(incoming).not.toHaveBeenCalled();
 
-  await act(async () => h.open!(['readest://book/abc']));
+  await act(async () => h.open!(['readest-marmalade://book/abc']));
   expect(incoming).toHaveBeenCalledTimes(1);
 });
 

@@ -28,8 +28,8 @@ export const parseShareDeepLink = (url: string): ShareDeepLink | null => {
   } catch {
     return null;
   }
-  if (parsed.protocol === 'readest:') {
-    // For readest://share/{token} the host portion holds the path segment
+  if (parsed.protocol === 'readest-marmalade:') {
+    // For readest-marmalade://share/{token} the host portion holds the path segment
     // before the slash. Use pathname for the token; url.host == 'share'.
     if (parsed.host !== 'share') return null;
     const token = parsed.pathname.replace(/^\/+/, '').replace(/\/+$/, '');

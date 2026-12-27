@@ -538,7 +538,9 @@ type AppRuntime = tauri_runtime_cef::CefRuntime;
 type AppRuntime = tauri::Wry;
 
 #[cfg(desktop)]
-const SINGLE_INSTANCE_DBUS_ID: &str = "com.bilingify.readest";
+// Fork-specific: distinct from the original Readest so a single-instance /
+// deep-link collision cannot route this fork's launch into the installed app.
+const SINGLE_INSTANCE_DBUS_ID: &str = "com.kegara.readest.marmalade";
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 #[cfg_attr(

@@ -25,13 +25,13 @@ use winreg::{
     RegKey,
 };
 
-const PREFERENCE_KEY: &str = r"Software\Readest";
+const PREFERENCE_KEY: &str = r"Software\ReadestMarmalade";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// Where Task Manager's Startup apps page records an app turned off there.
 const STARTUP_APPROVED_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 /// The Run value Tauri's uninstaller deletes (its product name).
-const RUN_VALUE: &str = "Readest";
+const RUN_VALUE: &str = "Readest Marmalade";
 /// Marks a launch from the Run value; declared in tauri.conf.json's CLI args.
 const AUTOSTART_ARG: &str = "--autostart";
 const TRAY_ID: &str = "readest";

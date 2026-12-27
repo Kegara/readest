@@ -24,7 +24,7 @@ export const DROPBOX_TOKEN_ENDPOINT = 'https://api.dropboxapi.com/oauth2/token';
 export const DROPBOX_SCOPE =
   'account_info.read files.metadata.read files.content.read files.content.write';
 export const DROPBOX_AUTH_PARAMS = { token_access_type: 'offline' };
-const DROPBOX_REDIRECT_SCHEME = 'readest-dropbox';
+const DROPBOX_REDIRECT_SCHEME = 'readest-marmalade-dropbox';
 
 export const buildDropboxOAuthConfig = (clientId: string): OAuthClientConfig => ({
   clientId,

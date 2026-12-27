@@ -37,17 +37,17 @@ describe('dropboxOAuthConfig', () => {
       scope: 'account_info.read files.metadata.read files.content.read files.content.write',
       authEndpoint: 'https://www.dropbox.com/oauth2/authorize',
       tokenEndpoint: 'https://api.dropboxapi.com/oauth2/token',
-      redirectUri: 'readest-dropbox://auth',
-      redirectScheme: 'readest-dropbox',
+      redirectUri: 'readest-marmalade-dropbox://auth',
+      redirectScheme: 'readest-marmalade-dropbox',
       authParams: { token_access_type: 'offline' },
     });
   });
 
   test('isDropboxOAuthRedirectUrl flags only the Dropbox redirect scheme', () => {
-    expect(isDropboxOAuthRedirectUrl('readest-dropbox://auth?code=x&state=y')).toBe(true);
-    expect(isDropboxOAuthRedirectUrl('READEST-DROPBOX://auth?code=x')).toBe(true);
-    expect(isDropboxOAuthRedirectUrl('readest-onedrive://auth?code=x')).toBe(false);
-    expect(isDropboxOAuthRedirectUrl('readest://auth-callback')).toBe(false);
+    expect(isDropboxOAuthRedirectUrl('readest-marmalade-dropbox://auth?code=x&state=y')).toBe(true);
+    expect(isDropboxOAuthRedirectUrl('READEST-MARMALADE-DROPBOX://auth?code=x')).toBe(true);
+    expect(isDropboxOAuthRedirectUrl('readest-marmalade-onedrive://auth?code=x')).toBe(false);
+    expect(isDropboxOAuthRedirectUrl('readest-marmalade://auth-callback')).toBe(false);
   });
 
   test('the env override wins over the baked app key', () => {
