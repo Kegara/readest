@@ -1,10 +1,12 @@
 //! Windows-only Tauri commands for Marmalade TTS (local ONNX speech synthesis).
 //! These expose the engine registry to the frontend via IPC.
 
+use std::thread;
+
 use tauri::command;
 
 use super::models::*;
-use super::registry;
+use super::{pocket, registry};
 use crate::Result;
 
 /// List installed Marmalade engines (language bundles on disk).
@@ -87,6 +89,139 @@ pub(crate) async fn marmalade_speak(
         }
     }
     Ok(MarmaladeSpeakResponse { pcm, sample_rate })
+}
+
+/// One streaming event delivered over the channel: either a finished
+/// mini-chunk's PCM16 bytes (little-endian mono at `sampleRate`) or the end
+/// of the run. `index` orders chunks within the request so the frontend can
+/// verify order even if delivery ever reordered (it does not, but the check
+/// is free and makes duplicates/losses loud instead of subtle).
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase", tag = "type", content = "data")]
+enum StreamMessage {
+    Chunk {
+        index: usize,
+        sample_rate: u32,
+        /// Raw little-endian PCM16 bytes — never a JSON number array.
+        pcm: Vec<u8>,
+    },
+    Done {
+        /// Total audio delivered, in playable seconds.
+        total_seconds: f64,
+        cancelled: bool,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+/// Response for `marmalade_speak_stream`: the run has started; its chunks
+/// and ending arrive over the channel.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarmaladeSpeakStreamResponse {
+    pub started: bool,
+}
+
+/// Synthesize text with a Marmalade voice, streaming each ready mini-chunk
+/// to the frontend through `on_chunk` the moment it completes instead of
+/// returning only after the whole text. This is what lets the producer run
+/// ahead of the consumer: playback starts on the first chunk while generation
+/// continues, so no paragraph boundary waits on a full-text round trip.
+///
+/// The command resolves as soon as the stream is STARTED (the engine worker
+/// takes it from there); every chunk and the final outcome travel over the
+/// channel. Cancellation uses the same published flag as the blocking path:
+/// `marmalade_cancel` stops generation between frames and chunks, and the
+/// stream reports what already arrived before ending.
+#[command]
+pub(crate) async fn marmalade_speak_stream(
+    payload: MarmaladeSpeakRequest,
+    on_chunk: tauri::ipc::Channel<StreamMessage>,
+) -> Result<MarmaladeSpeakStreamResponse> {
+    // Resolve the voice without holding the registry mutex during synthesis:
+    // the lock is taken only for discovery/loading here, then released so a
+    // cancel or a voice listing never queues behind a long run.
+    let (text, voice_key) = {
+        let mut reg = registry().lock().map_err(|e| crate::Error::NativeTTSError(e.to_string()))?;
+        reg.refresh();
+        let language = payload.language.trim();
+        if language.is_empty() {
+            return Err(crate::Error::NativeTTSError("language is required".into()));
+        }
+        let voices = reg.voices_for(language);
+        if voices.is_empty() {
+            return Err(crate::Error::NativeTTSError(format!(
+                "no Marmalade engine installed for language '{language}'"
+            )));
+        }
+        let voice_key = if payload.voice.is_empty() {
+            voices[0].0.key.to_string()
+        } else {
+            payload.voice.clone()
+        };
+        (payload.text.clone(), voice_key)
+    };
+
+    // Start the producer. It owns everything it needs (bundle facts, token-
+    // izer, voice embedding, per-run RNG) and reaches the sessions through
+    // shared locks; exactly one run exists at a time, so exclusivity holds.
+    let stream = {
+        let mut reg = registry().lock().map_err(|e| crate::Error::NativeTTSError(e.to_string()))?;
+        reg.synthesize_stream(&text, &voice_key)
+            .map_err(crate::Error::NativeTTSError)?
+    };
+
+    // Pump the engine's events onto the IPC channel from this thread. The
+    // engine worker keeps generating while the pump forwards; neither waits
+    // for the other beyond the channel's own backpressure.
+    thread::Builder::new()
+        .name("marmalade-stream".into())
+        .spawn(move || {
+            loop {
+                match stream.recv() {
+                    Some(pocket::SynthEvent::Chunk { index, pcm, sample_rate }) => {
+                        // Little-endian PCM16 bytes, the same wire shape the
+                        // blocking response used — just chunked.
+                        let mut bytes = Vec::with_capacity(pcm.len() * 2);
+                        for sample in &pcm {
+                            bytes.extend_from_slice(&sample.to_le_bytes());
+                        }
+                        if on_chunk
+                            .send(StreamMessage::Chunk {
+                                index,
+                                sample_rate,
+                                pcm: bytes,
+                            })
+                            .is_err()
+                        {
+                            // Frontend gone (closed window, aborted request):
+                            // stop producing. The caller's abort path sets the
+                            // engine's cancel flag.
+                            break;
+                        }
+                    }
+                    Some(pocket::SynthEvent::Done {
+                        outcome,
+                        total_seconds,
+                    }) => {
+                        let _ = on_chunk.send(StreamMessage::Done {
+                            total_seconds,
+                            cancelled: matches!(outcome, pocket::StreamOutcome::Cancelled),
+                        });
+                        break;
+                    }
+                    Some(pocket::SynthEvent::Failed { message }) => {
+                        let _ = on_chunk.send(StreamMessage::Failed { message });
+                        break;
+                    }
+                    None => break,
+                }
+            }
+        })
+        .map_err(|e| crate::Error::NativeTTSError(format!("stream pump: {e}")))?;
+
+    Ok(MarmaladeSpeakStreamResponse { started: true })
 }
 
 /// Cancel any in-flight Marmalade synthesis. Takes only the published

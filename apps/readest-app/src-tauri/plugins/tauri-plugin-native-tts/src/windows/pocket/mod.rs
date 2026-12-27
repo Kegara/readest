@@ -22,5 +22,5 @@ pub mod tokenizer;
 pub mod voices;
 
 pub use bundle::PocketBundle;
-pub use engine::{PocketEngine, SynthChunk};
+pub use engine::{PocketEngine, StreamOutcome, SynthChunk, SynthEvent, SynthStream};
 pub use voices::{VoiceInfo, latent_location, voices_for};

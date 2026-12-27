@@ -196,6 +196,24 @@ impl EngineRegistry {
         engine.synthesize(text, voice_key, progress)
     }
 
+    /// Start a streaming synthesis on the active engine: each finished
+    /// mini-chunk arrives through the returned stream's channel as soon as it
+    /// completes, so a consumer can play chunk 0 while the producer still
+    /// generates chunk 1. The stream borrows nothing from the registry — the
+    /// engine worker owns everything it needs — so this returns immediately
+    /// and the mutex is free for cancel, voice listing, or engine swap while
+    /// the run proceeds.
+    pub fn synthesize_stream(
+        &mut self,
+        text: &str,
+        voice_key: &str,
+    ) -> Result<pocket::SynthStream, String> {
+        let Some((_, engine)) = self.active.as_mut() else {
+            return Err("no engine loaded".into());
+        };
+        engine.synthesize_stream(text, voice_key)
+    }
+
     pub fn cancel(&self) {
         // The engine's own flag; no registry lock needed here.
         if let Some((_, engine)) = &self.active {

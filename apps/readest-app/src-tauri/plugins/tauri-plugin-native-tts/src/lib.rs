@@ -98,6 +98,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
         windows::commands::marmalade_list_engines,
         windows::commands::marmalade_list_voices,
         windows::commands::marmalade_speak,
+        windows::commands::marmalade_speak_stream,
         windows::commands::marmalade_cancel
     ]);
     #[cfg(all(desktop, not(any(target_os = "windows", target_os = "linux"))))]
