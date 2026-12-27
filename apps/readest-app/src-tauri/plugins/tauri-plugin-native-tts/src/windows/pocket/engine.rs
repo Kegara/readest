@@ -312,7 +312,14 @@ impl PocketEngine {
     }
 
     /// One mini-chunk end to end: tokenize, condition, AR-generate latents,
-    /// decode with mimi, apply gain and fade.
+    /// decode with mimi incrementally, apply gain and fade.
+    ///
+    /// Streaming pipeline: instead of generating all AR frames then decoding
+    /// once, we decode in blocks as soon as enough frames accumulate. This
+    /// reduces time-to-first-audio within a chunk without introducing
+    /// multi-threaded ONNX runs (which are unsafe with shared &mut state).
+    /// The block size matches the mimi exact-batch limit so each decode call
+    /// is already optimal; leftover frames at EOS get one final partial batch.
     fn synthesize_chunk(
         &mut self,
         chunk: &str,
@@ -333,18 +340,50 @@ impl PocketEngine {
         }
 
         let mut ar = self.start_ar_session(voice_embedding, &tokens, chunk)?;
-        // The voice's locked sampling temperature (#232 equivalent).
         let noise_std = voices::temperature(voice_key).sqrt();
-        let mut latents: Vec<f32> = Vec::new();
         let dim = self.bundle.latent_dim as usize;
+        let spf = self.bundle.samples_per_frame as usize;
+
+        // Decode block size: use the mimi exact-batch capacity so each decode
+        // call processes the maximum safe number of frames per run.
+        let capacity = state::mimi_ring_capacity(
+            &self.bundle.mimi_state_manifest,
+            self.bundle.mimi_ring_axis,
+        )?;
+        let decode_block = state::max_exact_batch(capacity).max(1);
+
+        // Pre-allocate PCM buffer sized to the hard cap (same as before).
+        let max_pcm_samples = MAX_FRAMES_HARD_CAP * spf;
+        let mut pcm_buf = vec![0.0f32; max_pcm_samples];
+        let mut pcm_written = 0usize;
+        let mut frame_count = 0usize;
+
+        // Accumulator for frames not yet decoded.
+        let mut latent_accum: Vec<f32> = Vec::with_capacity(decode_block * dim);
+
         loop {
             if self.cancelled.load(Ordering::Relaxed) {
                 return Err("cancelled".into());
             }
             match self.step_ar(&mut ar, noise_std)? {
                 Some(latent) => {
-                    latents.extend_from_slice(&latent);
-                    if latents.len() / dim >= MAX_FRAMES_HARD_CAP {
+                    latent_accum.extend_from_slice(&latent);
+                    frame_count += 1;
+
+                    // Decode when we have a full block ready.
+                    if frame_count >= decode_block {
+                        let n_frames = frame_count;
+                        self.decode_into(
+                            &latent_accum,
+                            n_frames,
+                            &mut pcm_buf,
+                            &mut pcm_written,
+                        )?;
+                        latent_accum.clear();
+                        frame_count = 0;
+                    }
+
+                    if frame_count * 0 + latent_accum.len() / dim >= MAX_FRAMES_HARD_CAP {
                         break;
                     }
                 }
@@ -352,20 +391,94 @@ impl PocketEngine {
             }
         }
 
-        // Decode: mimi in exact batches.
-        let num_frames = latents.len() / dim;
-        let pcm_f32 = self.decode_latents(&latents, num_frames)?;
+        // Final partial batch (EOS tail or remainder).
+        if !latent_accum.is_empty() {
+            let n_frames = latent_accum.len() / dim;
+            self.decode_into(&latent_accum, n_frames, &mut pcm_buf, &mut pcm_written)?;
+        }
+
         // Voice gain (#228 equivalent), then the chunk-end fade (#223).
         let gain = voices::gain_db(&self.engine_name, voice_key);
-        let mut pcm = pcm_f32;
+        let pcm = &mut pcm_buf[..pcm_written];
         if gain != 0.0 {
             let linear = 10f32.powf(gain / 20.0);
             for s in pcm.iter_mut() {
                 *s *= linear;
             }
         }
-        fade_out_tail(&mut pcm, (self.bundle.sample_rate as usize) * 40 / 1000);
-        Ok(pcm_f32_to_pcm16(&pcm))
+        fade_out_tail(pcm, (self.bundle.sample_rate as usize) * 40 / 1000);
+        Ok(pcm_f32_to_pcm16(pcm))
+    }
+
+    /// Decode accumulated latent frames into `pcm_buf` starting at
+    /// `pcm_written`, using the mimi decoder's exact-batch path. Advances
+    /// `pcm_written` by the decoded sample count.
+    fn decode_into(
+        &mut self,
+        latents: &[f32],
+        num_frames: usize,
+        pcm_buf: &mut Vec<f32>,
+        pcm_written: &mut usize,
+    ) -> Result<(), String> {
+        if latents.is_empty() || num_frames == 0 {
+            return Ok(());
+        }
+        let dim = self.bundle.latent_dim as usize;
+        let capacity = state::mimi_ring_capacity(
+            &self.bundle.mimi_state_manifest,
+            self.bundle.mimi_ring_axis,
+        )?;
+        let batch = state::max_exact_batch(capacity);
+        let mut mimi_states = state::init_states(&self.bundle.mimi_state_manifest);
+
+        let mut start = 0usize;
+        while start < num_frames {
+            let end = (start + batch).min(num_frames);
+            let n = end - start;
+            let part: Vec<f32> = latents[start * dim..end * dim].to_vec();
+            let latent_tensor = Tensor::from_array(([1usize, n, dim], part)).map_err(err)?;
+
+            // Borrowed zero-copy state inputs.
+            let outputs = {
+                let mut inputs: Vec<(String, SessionInputValue<'_>)> =
+                    Vec::with_capacity(1 + mimi_states.len());
+                inputs.push(("latent".into(), latent_tensor.into()));
+                state::bind_state_inputs_borrowed(
+                    &self.bundle.mimi_state_manifest,
+                    &mut mimi_states,
+                    &mut inputs,
+                )?;
+                self.mimi_decoder.run(inputs).map_err(err)?
+            };
+
+            let value = outputs
+                .get("audio_frame")
+                .ok_or("mimi_decoder did not return 'audio_frame'")?;
+            let tensor = value
+                .view()
+                .downcast::<DynTensorValueType>()
+                .map_err(|e| format!("audio_frame: {e}"))?;
+            let (_, data) = tensor.try_extract_tensor::<f32>().map_err(|e| format!("{e}"))?;
+
+            let dest_start = *pcm_written;
+            let dest_end = dest_start + data.len();
+            if dest_end > pcm_buf.len() {
+                return Err(format!(
+                    "PCM buffer overflow: need {dest_end}, have {}",
+                    pcm_buf.len()
+                ));
+            }
+            pcm_buf[dest_start..dest_end].copy_from_slice(data);
+            *pcm_written = dest_end;
+
+            state::update_states_from_result(
+                &self.bundle.mimi_state_manifest,
+                &outputs,
+                &mut mimi_states,
+            )?;
+            start = end;
+        }
+        Ok(())
     }
 
     /// Phase 1 (voice conditioning) + phase 2 (text conditioning), leaving
@@ -622,6 +735,11 @@ impl PocketEngine {
     }
 
     /// Decode latent frames through mimi in exact batches.
+    ///
+    /// Retained for external callers (e.g. tests) that decode a complete
+    /// latent buffer at once. The production `synthesize_chunk` path uses
+    /// [`decode_into`] for incremental streaming within a chunk.
+    #[allow(dead_code)]
     fn decode_latents(&mut self, latents: &[f32], num_frames: usize) -> Result<Vec<f32>, String> {
         if latents.is_empty() || num_frames == 0 {
             return Ok(Vec::new());
