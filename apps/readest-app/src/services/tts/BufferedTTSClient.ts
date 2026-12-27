@@ -517,7 +517,14 @@ export class BufferedTTSClient implements TTSClient {
       const voiceId = await this.#voiceFor(mark.language, mark.voice);
       this.#currentVoiceId = await this.getVoiceIdFromLang(mark.language);
       try {
-        const audio = await this.#synthesizeWithRetry(mark.language, mark.text, voiceId, signal);
+        // Streaming providers prepare the first sentence piece by piece: the
+        // audio is ready to schedule before the full sentence finishes, so a
+        // paragraph that starts right after this preload does not wait on a
+        // cold synthesis at its boundary. Other providers keep the plain call.
+        const streaming = this.#streamingCapable() && i === 0;
+        const audio = streaming
+          ? await this.#synthesizeStreamingMark(mark, voiceId, signal)
+          : await this.#synthesizeWithRetry(mark.language, mark.text, voiceId, signal);
         if (audio) this.#recordDurations(voiceId, mark.text, audio.boundaries);
         if (audio && i === 0 && !signal.aborted) {
           const req = { lang: mark.language, text: mark.text, voice: voiceId, pitch: this.#pitch };
@@ -858,6 +865,40 @@ export class BufferedTTSClient implements TTSClient {
   // duration comes from decoding.
   #estimatePieceSeconds(chunk: Uint8Array): number {
     return chunk.byteLength / 2 / 24_000;
+  }
+
+  // Synthesize one mark through a streaming provider and return its audio as
+  // a single ArrayBuffer (the shape #prepareAhead and the playback scheduler
+  // both consume). Used by the preload path so the next paragraph's first
+  // sentence is ready before its session boots, instead of starting cold at
+  // the boundary. Pieces arrive in order; they are concatenated here exactly
+  // as the blocking response would have been.
+  async #synthesizeStreamingMark(
+    mark: TTSMark,
+    voiceId: string,
+    signal: AbortSignal,
+  ): Promise<{ data: ArrayBuffer; boundaries: TTSWordBoundary[] } | undefined> {
+    const pieces: Uint8Array[] = [];
+    const audio = await this.#synthesizeWithRetry(
+      mark.language,
+      mark.text,
+      voiceId,
+      signal,
+      3,
+      (chunk) => {
+        pieces.push(chunk);
+      },
+    );
+    if (!audio || !pieces.length) return audio;
+    let total = 0;
+    for (const piece of pieces) total += piece.byteLength;
+    const pcm = new Uint8Array(total);
+    let offset = 0;
+    for (const piece of pieces) {
+      pcm.set(piece, offset);
+      offset += piece.byteLength;
+    }
+    return { data: pcmBytesToWav(pcm).slice(0), boundaries: audio.boundaries };
   }
 
   // Drain accounting: `secondsJustPlayed` leaves the buffer as they become
