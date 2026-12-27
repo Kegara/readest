@@ -106,6 +106,16 @@ impl SynthStream {
     pub fn recv(&self) -> Option<SynthEvent> {
         self.rx.recv().ok()
     }
+
+    /// Like [`recv`](Self::recv), but waits at most `timeout`: a consumer that
+    /// also tracks an audible-stall budget needs to observe the waiting itself
+    /// instead of blocking inside the stream.
+    pub fn recv_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<SynthEvent, mpsc::RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
 }
 
 /// Live state of an in-flight autoregressive synthesis for one chunk.

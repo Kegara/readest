@@ -688,8 +688,15 @@ export class BufferedTTSClient implements TTSClient {
         let prepared: PreparedChunk;
         if (streaming && ahead && aheadIndex === index) {
           // This mark was prepared ahead while the previous one played: take
-          // its ready pieces instead of synthesizing again.
-          prepared = await ahead.take();
+          // its ready pieces instead of synthesizing again. A failed or empty
+          // lookahead falls back to the audio already in hand, synthesized
+          // the normal way — it never dead-ends the session.
+          try {
+            prepared = await ahead.take();
+          } catch (error) {
+            console.warn('Lookahead preparation failed for:', mark.text, error);
+            prepared = await this.#prepareChunkBuffer(webPlayer, audio.data, rate);
+          }
           ahead = null;
           aheadIndex = -1;
         } else {
