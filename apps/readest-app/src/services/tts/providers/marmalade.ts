@@ -298,12 +298,8 @@ export class MarmaladeSpeechProvider implements SpeechProvider {
   ): Promise<void> {
     let nextIndex = 0;
     let channelDone: (() => void) | null = null;
-    let channelFailed: ((err: Error) => void) | null = null;
     const ended = new Promise<void>((resolve) => {
       channelDone = resolve;
-    });
-    const failure = new Promise<never>((_, reject) => {
-      channelFailed = reject;
     });
     const channel = new Channel<MarmaladeStreamEvent>((event) => {
       const { index, sampleRate, pcm, message } = eventData(event);
@@ -324,7 +320,11 @@ export class MarmaladeSpeechProvider implements SpeechProvider {
         // run ends (they have no live callback of their own).
         onChunk?.(bytes);
       } else if (event.type === 'failed') {
-        channelFailed?.(new Error(message as string));
+        // The engine may reject an individual oversized chunk while the rest
+        // of the run is still usable. Settle with whatever pieces arrived so
+        // far instead of failing the whole run — the consumer decides whether
+        // to play the partial audio.
+        console.warn(`[marmalade] stream failed: ${message as string}`);
         channelDone?.();
       } else {
         // done: cancelled runs still settle with whatever arrived (the
@@ -351,7 +351,7 @@ export class MarmaladeSpeechProvider implements SpeechProvider {
     });
     try {
       await started;
-      await Promise.race([ended, failure]);
+      await ended;
     } catch (err) {
       this.#settleRun(run, err instanceof Error ? err : new Error(String(err)));
       return;
