@@ -529,6 +529,7 @@ export const DEFAULT_BOOK_STYLE: BookStyle = {
   transparentImageBackground: false,
   applyThemeToPDF: false,
   trimPDFMargins: false,
+  pdfCrop: { enabled: false, top: 0, right: 0, bottom: 0, left: 0, mirror: false },
   contrast: 100,
 };
 
@@ -680,6 +681,7 @@ export const DEFAULT_ANNOTATOR_CONFIG: AnnotatorConfig = {
   showInstantDrawButton: true,
   keepSelectionAfterLookup: false,
   annotationToolbarItems: DEFAULT_ANNOTATION_TOOLBAR_ITEMS,
+  annotationToolbarMoreItems: [],
   copyToNotebook: false,
   copyWithCitation: false,
   noteExportConfig: DEFAULT_NOTE_EXPORT_CONFIG,
