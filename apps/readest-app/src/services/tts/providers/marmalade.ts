@@ -39,10 +39,18 @@ interface MarmaladeVoicesResponse {
 }
 
 // One event of a streaming synthesis run, as the Rust command sends them.
+// The Rust side serialises with serde(tag = "type", content = "data"), so the
+// payload fields arrive nested under `data`; the handler below normalises that
+// shape before use.
 type MarmaladeStreamEvent =
-  | { type: 'chunk'; index: number; sampleRate: number; pcm: number[] }
-  | { type: 'done'; totalSeconds: number; cancelled: boolean }
-  | { type: 'failed'; message: string };
+  | { type: 'chunk'; data: { index: number; sampleRate: number; pcm: number[] } }
+  | { type: 'done'; data: { totalSeconds: number; cancelled: boolean } }
+  | { type: 'failed'; data: { message: string } };
+
+// Flatten a wire event so downstream code reads index/sampleRate/pcm directly
+// regardless of whether the transport nested them under `data`.
+const eventData = (event: MarmaladeStreamEvent): Record<string, unknown> =>
+  event.data ?? ({} as Record<string, unknown>);
 
 // Languages the shipped catalogs cover; anything else has no installed
 // engine and is reported unavailable.
@@ -298,24 +306,25 @@ export class MarmaladeSpeechProvider implements SpeechProvider {
       channelFailed = reject;
     });
     const channel = new Channel<MarmaladeStreamEvent>((event) => {
+      const { index, sampleRate, pcm, message } = eventData(event);
       if (event.type === 'chunk') {
         // Order check: the channel itself preserves order, but an out-of-
         // order or repeated index would mean duplicated/lost audio, so skip
         // the piece rather than play corrupted speech.
-        if (event.index !== nextIndex) {
-          console.warn(`[marmalade] chunk ${event.index} out of order (expected ${nextIndex})`);
+        if (index !== nextIndex) {
+          console.warn(`[marmalade] chunk ${index} out of order (expected ${nextIndex})`);
           return;
         }
         nextIndex += 1;
-        run.sampleRate = event.sampleRate;
-        const bytes = new Uint8Array(event.pcm);
+        run.sampleRate = sampleRate as number;
+        const bytes = new Uint8Array(pcm as number[]);
         run.pieces.push(bytes);
         // The originator sees every piece as it lands, in arrival order;
         // joiners receive the same pieces through their own result once the
         // run ends (they have no live callback of their own).
         onChunk?.(bytes);
       } else if (event.type === 'failed') {
-        channelFailed?.(new Error(event.message));
+        channelFailed?.(new Error(message as string));
         channelDone?.();
       } else {
         // done: cancelled runs still settle with whatever arrived (the
