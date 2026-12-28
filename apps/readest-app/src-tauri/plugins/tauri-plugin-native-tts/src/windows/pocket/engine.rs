@@ -284,10 +284,38 @@ impl Worker {
         }
         let max_tokens = self.bundle.max_token_per_chunk as usize;
         if tokens.len() > max_tokens {
-            return Err(format!(
-                "chunk has {} tokens (cap {max_tokens}); the chunker should have prevented this",
-                tokens.len()
-            ));
+            // preprocess::prepare_chunk puede agregar texto (espacios,
+            // puntación terminal), empujando el chunk sobre los 50 tokens
+            // después del preprocesamiento. Dividir en sub-chunks más
+            // pequeños y sintetizar cada uno por separado en lugar de
+            // rechazar el chunk entero — así no se pierde audio de la
+            // oración.
+            let sub_chunks = chunk_text_with(
+                &self.tokenizer,
+                self.bundle.max_token_per_chunk as usize,
+                &prepared,
+            );
+            let mut pcm = Vec::new();
+            for sub_chunk in sub_chunks {
+                match self.synthesize_chunk_inner(&sub_chunk) {
+                    Ok(mut sub_pcm) => pcm.append(&mut sub_pcm),
+                    Err(e) => return Err(e),
+                }
+            }
+            return Ok(pcm);
+        }
+        self.synthesize_chunk_inner(chunk)
+    }
+
+    /// Síntesis de un sub-chunk individual: la lógica original (sesión AR,
+    /// decodificado mimi, gain y fade). Se usa directamente para chunks
+    /// dentro del límite y por `synthesize_chunk` para cada sub-chunk de
+    /// un chunk que preparó a más de `max_token_per_chunk` tokens.
+    fn synthesize_chunk_inner(&mut self, chunk: &str) -> Result<Vec<i16>, String> {
+        let prepared = preprocess::prepare_chunk(chunk, &self.bundle);
+        let tokens = self.tokenizer.encode(&prepared);
+        if tokens.is_empty() {
+            return Ok(Vec::new());
         }
 
         let mut ar = self.start_ar_session(&tokens, chunk)?;
@@ -1339,3 +1367,85 @@ fn split_sentences(text: &str) -> Vec<String> {
 
 #[allow(dead_code)]
 fn unused(_: Arc<Mutex<PocketStates>>, _: DynValue) {}
+
+
+/// Split prepared text into sentence-sized sub-chunks no larger than
+/// `max_token_per_chunk` tokens (Android's sentence/comma/word discipline).
+/// Free function so both `PocketEngine` and `Worker` can reuse the same
+/// splitting when a prepared chunk exceeds the token cap.
+fn chunk_text_with(tokenizer: &PocketTokenizer, max_tokens: usize, prepared: &str) -> Vec<String> {
+    let sentences = split_sentences(prepared);
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for sentence in sentences {
+        if sentence.trim().is_empty() {
+            continue;
+        }
+        let candidate = if current.is_empty() {
+            sentence.clone()
+        } else {
+            format!("{current} {sentence}")
+        };
+        let token_count = tokenizer.encode(&candidate).len();
+        if token_count <= max_tokens {
+            current = candidate;
+        } else {
+            if !current.is_empty() {
+                chunks.push(std::mem::take(&mut current));
+            }
+            chunks.extend(subsplit_with(tokenizer, max_tokens, &sentence));
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+fn subsplit_with(tokenizer: &PocketTokenizer, max_tokens: usize, sentence: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for part in sentence.split([',', ';', ':']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let candidate = if current.is_empty() {
+            part.to_string()
+        } else {
+            format!("{current}, {part}")
+        };
+        if tokenizer.encode(&candidate).len() <= max_tokens {
+            current = candidate;
+        } else {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+            out.extend(split_long_word_with(tokenizer, max_tokens, part));
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+fn split_long_word_with(tokenizer: &PocketTokenizer, max_tokens: usize, word: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for ch in word.chars() {
+        let candidate = format!("{current}{ch}");
+        if tokenizer.encode(&candidate).len() <= max_tokens {
+            current = candidate;
+        } else {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+            current = ch.to_string();
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
