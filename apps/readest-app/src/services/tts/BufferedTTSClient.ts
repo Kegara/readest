@@ -619,7 +619,7 @@ export class BufferedTTSClient implements TTSClient {
         if (nextMark && (!lane.mark || lane.index < index)) {
           lane.index = index + 1;
           lane.mark = this.#prepareAheadMark(nextMark, signal, generation);
-          console.warn(`[TTS Scheduler] Lookahead started for mark index ${nextMark.index} (preparing ahead of ${index})`);
+          console.warn(`[TTS Scheduler] Lookahead started for mark ${index + 1} (preparing ahead of ${index}: "${nextMark.text.slice(0, 40)}")`);
         }
 
         let audio: { data: ArrayBuffer; boundaries: TTSWordBoundary[] } | undefined;
