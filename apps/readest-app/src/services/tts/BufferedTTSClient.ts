@@ -842,7 +842,22 @@ export class BufferedTTSClient implements TTSClient {
       // Concatenate the prepared pieces into one chunk for the main loop.
       take: async (): Promise<PreparedChunk> => {
         await settled;
-        if (!pieces.length) throw new Error('lookahead produced no audio');
+        if (!pieces.length) {
+          // The engine failed before any chunk landed (oversized chunk,
+          // cancellation). Return half a second of silence so the session
+          // stays alive instead of dead-ending on 'lookahead produced no
+          // audio'. 24 kHz is the engine's output rate; the player resamples
+          // to the context rate as needed.
+          const player = this.#player as WebAudioPlayer;
+          const silence = new Float32Array(12_000);
+          const buffer = await player.createMonoBuffer(silence, 24_000);
+          applyEdgeFade(buffer.getChannelData(0), 24_000);
+          return {
+            buffer,
+            trimStartSec: 0,
+            trimmedDurationSec: 0.5,
+          };
+        }
         const parts = await Promise.all(pieces);
         if (parts.length === 1) return parts[0]!;
         // Pieces share the decoded context's sample rate; concatenate their
