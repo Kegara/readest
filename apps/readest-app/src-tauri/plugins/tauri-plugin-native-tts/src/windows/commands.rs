@@ -109,12 +109,14 @@ pub(crate) async fn marmalade_speak(
 pub enum StreamMessage {
     Chunk {
         index: usize,
+        #[serde(rename = "sampleRate")]
         sample_rate: u32,
         /// Raw little-endian PCM16 bytes — never a JSON number array.
         pcm: Vec<u8>,
     },
     Done {
         /// Total audio delivered, in playable seconds.
+        #[serde(rename = "totalSeconds")]
         total_seconds: f64,
         cancelled: bool,
     },

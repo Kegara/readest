@@ -609,27 +609,17 @@ export class BufferedTTSClient implements TTSClient {
         };
         if (index === 0) this.#playingParagraphKey = this.#preparedKey(req, rate);
 
-        // Kick off the NEXT mark's synthesis+preparation once THIS mark has
-        // proven it is progressing â€” its first audio piece has landed. Before
-        // that, both would fight for the engine's sessions from the first
-        // frame and delay the paragraph about to be heard; after it, the
-        // producer runs ahead of the consumer by one mark while this one
-        // plays. The buffer target grows when the measured margin shrinks.
+        // Kick off the NEXT mark's synthesis+preparation right away, without
+        // waiting for this mark's first piece: the engine serializes runs on
+        // its session mutexes anyway, so an early start never adds engine
+        // contention — it only removes the artificial ordering delay that
+        // made the next block wait for this one to finish. This is what
+        // keeps the producer a full mark ahead of the consumer.
         const nextMark = streaming && index + 1 < marks.length ? marks[index + 1]! : null;
-        let startAhead: (() => void) | null = null;
         if (nextMark && (!lane.mark || lane.index < index)) {
-          let started = false;
-          startAhead = () => {
-            if (started || signal.aborted || this.#activeGeneration !== generation) return;
-            started = true;
-            lane.index = index + 1;
-            lane.mark = this.#prepareAheadMark(nextMark, signal, generation);
-          };
-          // A stall guard: if this mark never produces a piece (tiny sentence
-          // synthesized in one response), the lookahead still starts on its
-          // own, within a few seconds of starting.
-          const stallTimer = setTimeout(startAhead, 4_000);
-          signal.addEventListener('abort', () => clearTimeout(stallTimer), { once: true });
+          lane.index = index + 1;
+          lane.mark = this.#prepareAheadMark(nextMark, signal, generation);
+          console.warn(`[TTS Scheduler] Lookahead started for mark index ${nextMark.index} (preparing ahead of ${index})`);
         }
 
         let audio: { data: ArrayBuffer; boundaries: TTSWordBoundary[] } | undefined;
@@ -640,7 +630,6 @@ export class BufferedTTSClient implements TTSClient {
             voiceId,
             signal,
             3,
-            startAhead ?? undefined,
           );
         } catch (error) {
           if (error instanceof SpeechSynthesisFatalError) {
@@ -737,7 +726,15 @@ export class BufferedTTSClient implements TTSClient {
               this.#prepareChunkBuffer(webPlayer, audio.data, rate));
           } catch (error) {
             // Malformed MP3 must not dead-end the session: same UX as no-audio.
-            console.warn('Failed to decode TTS audio for:', mark.text, error);
+            console.warn(
+              'Failed to decode TTS audio for:',
+              mark.text,
+              error,
+              '| audioBytes:',
+              audio.data?.byteLength,
+              '| sampleRate:',
+              audio.sampleRate,
+            );
             queue.push({ kind: 'chunk-skip', markName: mark.name });
             continue;
           }

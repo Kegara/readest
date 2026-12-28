@@ -249,11 +249,9 @@ export class MarmaladeSpeechProvider implements SpeechProvider {
       const index = run!.waiters.indexOf(waiter);
       if (index >= 0) run!.waiters.splice(index, 1);
       rejectWaiter(new DOMException('Aborted', 'AbortError'));
-      if (isOrigin && run!.streamId !== null) {
-        void invoke('plugin:native-tts|marmalade_cancel_stream', {
-          streamId: run!.streamId,
-        }).catch(() => {});
-      }
+      // No cancelamos el stream individual aquí: el abort del signal puede
+      // venir de un cambio de párrafo (handover), no de una parada real del
+      // usuario. Solo `marmalade_cancel` (stop/shutdown global) detiene todo.
     };
     if (signal.aborted) {
       onAbort();
@@ -267,6 +265,7 @@ export class MarmaladeSpeechProvider implements SpeechProvider {
       // cancellation, engine error). With no pieces there is nothing to play,
       // but returning silence keeps the session alive instead of aborting it.
       if (run.pieces.length === 0) {
+        console.warn('[marmalade] synthesize NO PIECES streamId=', run.streamId, 'sampleRate=', run.sampleRate);
         const silence = new Uint8Array(run.sampleRate / 2);
         return {
           audio: pcmToWav(silence, run.sampleRate),
@@ -283,8 +282,10 @@ export class MarmaladeSpeechProvider implements SpeechProvider {
         audio.set(piece, offset);
         offset += piece.byteLength;
       }
+      const wav = pcmToWav(audio, run.sampleRate);
+      console.warn('[marmalade] synthesize result streamId=', run.streamId, 'wavBytes=', wav.byteLength, 'sampleRate=', run.sampleRate, 'pieces=', run.pieces.length);
       return {
-        audio: pcmToWav(audio, run.sampleRate),
+        audio: wav,
         // The engine reports no word timings; empty degrades highlighting to
         // the sentence level, which BufferedTTSClient supports.
         boundaries: [],
@@ -312,8 +313,19 @@ export class MarmaladeSpeechProvider implements SpeechProvider {
       channelDone = resolve;
     });
     const channel = new Channel<MarmaladeStreamEvent>((event) => {
+      // Tolerate Rust's enum tag casing: the backend serializes with
+      // `tag = "type"` without forcing lowercase, so variants arrive as
+      // "Chunk"/"Done"/"Failed" (capitalized) while we compare lowercase.
+      const rawType = String((event as any)?.type ?? '');
+      const type = rawType.toLowerCase() as 'chunk' | 'done' | 'failed';
       const { index, sampleRate, pcm, message } = eventData(event);
-      if (event.type === 'chunk') {
+      if (type === 'chunk') {
+        const pcmLen = Array.isArray(pcm) ? pcm.length : (pcm as any)?.byteLength ?? 0;
+        console.warn('[marmalade] channel chunk: index=', index, 'pcmLen=', pcmLen);
+      } else {
+        console.warn('[marmalade] channel event type=', type, 'message=', message);
+      }
+      if (type === 'chunk') {
         // Order check: the channel itself preserves order, but an out-of-
         // order or repeated index would mean duplicated/lost audio, so skip
         // the piece rather than play corrupted speech.
@@ -322,19 +334,24 @@ export class MarmaladeSpeechProvider implements SpeechProvider {
           return;
         }
         nextIndex += 1;
-        run.sampleRate = sampleRate as number;
+        // Never overwrite the 24 kHz default with undefined: a missing
+        // sampleRate field would otherwise poison the WAV header and make
+        // every later decodeAudioData fail.
+        if (typeof sampleRate === 'number' && sampleRate > 0) {
+          run.sampleRate = sampleRate;
+        }
         const bytes = new Uint8Array(pcm as number[]);
         run.pieces.push(bytes);
         // The originator sees every piece as it lands, in arrival order;
         // joiners receive the same pieces through their own result once the
         // run ends (they have no live callback of their own).
         onChunk?.(bytes);
-      } else if (event.type === 'failed') {
+      } else if (type === 'failed') {
         // The engine may reject an individual oversized chunk while the rest
         // of the run is still usable. Settle with whatever pieces arrived so
         // far instead of failing the whole run — the consumer decides whether
         // to play the partial audio.
-        console.warn(`[marmalade] stream failed: ${message as string}`);
+        console.warn(`[marmalade] stream failed: ${message as string} (index=${index}, pcmBytes=${pcm.byteLength})`);
         channelDone?.();
       } else {
         // done: cancelled runs still settle with whatever arrived (the
@@ -351,18 +368,18 @@ export class MarmaladeSpeechProvider implements SpeechProvider {
     );
     started.then((response) => {
       run.streamId = response.streamId;
-      // The command started the run, but this call was already aborted: cancel
-      // the stream now so no engine time goes to audio nobody will play.
-      if (signal.aborted) {
-        void invoke('plugin:native-tts|marmalade_cancel_stream', {
-          streamId: response.streamId,
-        }).catch(() => {});
-      }
+      console.warn('[marmalade] stream started streamId=', response.streamId, 'signalAborted=', signal.aborted);
+      // No cancelamos el stream individual aquí: el abort del signal puede
+      // venir de un cambio de párrafo (handover), no de una parada real del
+      // usuario. El stream sigue generando audio hasta su `done` natural.
+      // Solo `marmalade_cancel` (stop/shutdown global) detiene todo.
     });
     try {
       await started;
       await ended;
+      console.warn('[marmalade] stream ended streamId=', run.streamId, 'pieces=', run.pieces.length, 'sampleRate=', run.sampleRate);
     } catch (err) {
+      console.warn('[marmalade] stream error streamId=', run.streamId, 'err=', String(err));
       this.#settleRun(run, err instanceof Error ? err : new Error(String(err)));
       return;
     }

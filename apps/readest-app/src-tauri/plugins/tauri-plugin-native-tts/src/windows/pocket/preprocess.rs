@@ -958,7 +958,9 @@ fn units_es(n: u32) -> String {
         "veinte", "veintiuno", "veintid\u{00F3}s", "veintitr\u{00E9}s", "veinticuatro", "veinticinco",
         "veintis\u{00E9}is", "veintisiete", "veintiocho", "veintinueve",
     ];
-    const TENS_LONG: [&str; 6] = ["treinta", "cuarenta", "cincuenta", "sesenta", "setenta", "ochenta"];
+    const TENS_LONG: [&str; 7] = [
+        "treinta", "cuarenta", "cincuenta", "sesenta", "setenta", "ochenta", "noventa",
+    ];
     if n < 20 {
         UNITS[n as usize].to_string()
     } else if n < 30 {

@@ -236,9 +236,18 @@ impl Worker {
                 return;
             }
             match self.synthesize_chunk(chunk) {
-                Ok(pcm) if !pcm.is_empty() => {
+                Ok(pcm) => {
+                    // Ensure at least one sample so the frontend receives a chunk
+                    // and doesn't conclude the stream is over (which would cancel it).
+                    let pcm = if pcm.is_empty() {
+                        log::warn!("synthesize_chunk: empty PCM, sending 1-sample silence");
+                        vec![0i16]
+                    } else {
+                        pcm
+                    };
                     total_seconds += pcm.len() as f64 / sample_rate as f64;
-                    if tx
+                    log::info!("synthesize_chunk sending index={} pcm_len={} sample_rate={}", index, pcm.len(), sample_rate);
+                if tx
                         .send(SynthEvent::Chunk {
                             index,
                             pcm,
@@ -295,12 +304,38 @@ impl Worker {
                 self.bundle.max_token_per_chunk as usize,
                 &prepared,
             );
+            log::info!(
+                "synthesize_chunk: oversize chunk divided into {} sub-chunks",
+                sub_chunks.len()
+            );
             let mut pcm = Vec::new();
-            for sub_chunk in sub_chunks {
-                match self.synthesize_chunk_inner(&sub_chunk) {
-                    Ok(mut sub_pcm) => pcm.append(&mut sub_pcm),
-                    Err(e) => return Err(e),
+            for (i, sub_chunk) in sub_chunks.iter().enumerate() {
+                match self.synthesize_chunk_inner(sub_chunk) {
+                    Ok(mut sub_pcm) => {
+                        log::info!(
+                            "synthesize_chunk: sub-chunk {}/{} -> {} PCM samples",
+                            i + 1,
+                            sub_chunks.len(),
+                            sub_pcm.len()
+                        );
+                        pcm.append(&mut sub_pcm);
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "synthesize_chunk: sub-chunk {}/{} failed: {}",
+                            i + 1,
+                            sub_chunks.len(),
+                            e
+                        );
+                        return Err(e);
+                    }
                 }
+            }
+            if pcm.is_empty() {
+                log::warn!(
+                    "synthesize_chunk: oversize chunk produced no audio ({} sub-chunks)",
+                    sub_chunks.len()
+                );
             }
             return Ok(pcm);
         }
@@ -425,7 +460,7 @@ impl Worker {
             // the outputs: ort's SessionOutputs borrow the session itself
             // (its values are Arc'd into it), and ORT's Run is NOT thread
             // safe, so the lock stays held for the whole extract-and-carry.
-            let mut session = self.mimi_decoder.lock().unwrap();
+            let mut session = self.mimi_decoder.lock().unwrap_or_else(|e| e.into_inner());
             let mut inputs: Vec<(String, SessionInputValue<'_>)> =
                 Vec::with_capacity(1 + mimi_states.len());
             inputs.push(("latent".into(), latent_tensor.into()));
@@ -579,7 +614,7 @@ impl Worker {
         let input = Tensor::from_array(([1usize, tokens.len()], token_ids)).map_err(err)?;
         // The guard outlives the outputs (they borrow the session) and ORT's
         // Run is not thread safe, so the lock is held for the whole call.
-        let mut session = self.text_conditioner.lock().unwrap();
+        let mut session = self.text_conditioner.lock().unwrap_or_else(|e| e.into_inner());
         let outputs = session
             .run(ort::inputs!["token_ids" => input])
             .map_err(err)?;
@@ -620,7 +655,7 @@ impl Worker {
         // Borrowed state inputs over the slots' storage. The session guard
         // outlives the outputs (they borrow the session) and ORT's Run is not
         // thread safe, so the lock is held from bind through state carry.
-        let mut session = self.flow_lm_main.lock().unwrap();
+        let mut session = self.flow_lm_main.lock().unwrap_or_else(|e| e.into_inner());
         let mut inputs: Vec<(String, SessionInputValue<'_>)> =
             Vec::with_capacity(2 + states.len());
         inputs.push(("sequence".into(), seq_tensor.into()));
@@ -699,7 +734,7 @@ impl Worker {
                 Tensor::from_array(([1usize, latent_dim], current.clone())).map_err(err)?;
             // The guard outlives the outputs (they borrow the session); ORT's
             // Run is not thread safe, so the lock is held for the whole call.
-            let mut session = self.flow_lm_flow.lock().unwrap();
+            let mut session = self.flow_lm_flow.lock().unwrap_or_else(|e| e.into_inner());
             let outputs = session
                 .run(ort::inputs![
                     "c" => c_tensor.view(),
@@ -1083,7 +1118,12 @@ impl PocketEngine {
 
     /// A voice's embedding: its shared latent × the speaker projection.
     fn voice_embedding(&self, voice_key: &str) -> Result<Vec<f32>, String> {
-        if let Some(hit) = self.voice_embeddings.lock().unwrap().get(voice_key) {
+        if let Some(hit) = self
+            .voice_embeddings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(voice_key)
+        {
             return Ok(hit.clone());
         }
         let loc = voices::latent_location(voice_key)
@@ -1104,7 +1144,7 @@ impl PocketEngine {
         let embedding = project(&latent, &self.speaker_projection, out_dim)?;
         self.voice_embeddings
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(voice_key.to_string(), embedding.clone());
         Ok(embedding)
     }
@@ -1374,6 +1414,7 @@ fn unused(_: Arc<Mutex<PocketStates>>, _: DynValue) {}
 /// Free function so both `PocketEngine` and `Worker` can reuse the same
 /// splitting when a prepared chunk exceeds the token cap.
 fn chunk_text_with(tokenizer: &PocketTokenizer, max_tokens: usize, prepared: &str) -> Vec<String> {
+    log::debug!("chunk_text_with: splitting prepared text of {} bytes", prepared.len());
     let sentences = split_sentences(prepared);
     let mut chunks: Vec<String> = Vec::new();
     let mut current = String::new();
@@ -1399,6 +1440,7 @@ fn chunk_text_with(tokenizer: &PocketTokenizer, max_tokens: usize, prepared: &st
     if !current.is_empty() {
         chunks.push(current);
     }
+    log::debug!("chunk_text_with: produced {} sub-chunks", chunks.len());
     chunks
 }
 

@@ -8980,6 +8980,7 @@ dependencies = [
  "base64 0.22.1",
  "block2",
  "cpal",
+ "log",
  "miniz_oxide 0.8.9",
  "objc2",
  "objc2-app-kit",
