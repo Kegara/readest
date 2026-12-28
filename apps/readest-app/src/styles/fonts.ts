@@ -75,27 +75,33 @@ const getCJKFontUrls = (): Record<string, string> => {
 
 type FontSettings = Pick<
   ViewSettings,
-  'serifFont' | 'sansSerifFont' | 'defaultCJKFont' | 'userStylesheet' | 'userUIStylesheet'
+  | 'serifFont'
+  | 'sansSerifFont'
+  | 'defaultCJKFont'
+  | 'fallbackFonts'
+  | 'userStylesheet'
+  | 'userUIStylesheet'
 >;
 
-const getNamedFonts = (document: Document) => {
+/** The CSS and attributes of a chapter that can name a font. */
+export const getNamedFonts = (document: Document) => {
   const names = Array.from(
-    document.querySelectorAll<HTMLElement>('[style*="font" i]'),
-    (element) => element.style.fontFamily,
+    document.querySelectorAll('[style*="font" i], [style*="--"], [face], [font-family]'),
+    (element) => ['style', 'face', 'font-family'].map((name) => element.getAttribute(name)).join(),
   );
-  const readRules = (rules: CSSRuleList) => {
-    for (const rule of Array.from(rules) as (CSSStyleRule & CSSGroupingRule)[]) {
-      if (rule.selectorText) names.push(rule.style.fontFamily);
-      if (rule.cssRules) readRules(rule.cssRules);
-    }
-  };
-  for (const sheet of Array.from(document.styleSheets)) {
+  const readSheet = (sheet: CSSStyleSheet | CSSGroupingRule) => {
     try {
-      readRules(sheet.cssRules);
+      for (const rule of Array.from(sheet.cssRules) as (CSSStyleRule & CSSImportRule)[]) {
+        // All of a rule: the name can be in a variable.
+        if (rule.selectorText) names.push(rule.style.cssText);
+        if (rule.cssRules) readSheet(rule);
+        if (rule.styleSheet) readSheet(rule.styleSheet);
+      }
     } catch {
       // A stylesheet from another site can't be read.
     }
-  }
+  };
+  Array.from(document.styleSheets).forEach(readSheet);
   return names.join();
 };
 
@@ -104,8 +110,8 @@ const getNamedFonts = (document: Document) => {
 // its text: the selected ones, the next in the list for what those lack, and
 // the ones that the book or the reader's own CSS names.
 const isCJKFontUsed = (document: Document, fonts: FontSettings) => {
-  const { serifFont, sansSerifFont, defaultCJKFont } = fonts;
-  const used = [serifFont, sansSerifFont, defaultCJKFont, ...FALLBACK_FONTS];
+  const { serifFont, sansSerifFont, defaultCJKFont, fallbackFonts = [] } = fonts;
+  const used = [serifFont, sansSerifFont, defaultCJKFont, ...fallbackFonts, ...FALLBACK_FONTS];
   if (defaultCJKFont !== COMPLETE_CJK_FONT) used.push(COMPLETE_CJK_FONT, ...CJK_SANS_SERIF_FONTS);
   const named = [getNamedFonts(document), fonts.userStylesheet, fonts.userUIStylesheet]
     .join()
@@ -378,13 +384,25 @@ export function createCustomFont(
   };
 }
 
+/** Mounts `fonts` in a document in place of the ones it has. */
+export const mountCustomFonts = (document: Document, fonts: CustomFont[]) => {
+  const ids = fonts.map((font) => `custom-font-${font.id}`);
+  document.querySelectorAll('style[id^="custom-font-"]').forEach((style) => {
+    if (!ids.includes(style.id)) style.remove();
+  });
+  fonts.forEach((font) => mountCustomFont(document, font));
+};
+
 export const mountCustomFont = (document: Document, font: CustomFont) => {
   // An SVG spine item has no <head> to mount into.
   if (!document.head) return;
   const fontStyleId = `custom-font-${font.id}`;
   const styleElement = document.getElementById(fontStyleId) || document.createElement('style');
   styleElement.id = fontStyleId;
-  styleElement.textContent = createFontCSS(font);
+  const css = createFontCSS(font);
+  // Setting the same rule again reloads the font, which WebKit refuses for the
+  // URL of a file.
+  if (styleElement.textContent !== css) styleElement.textContent = css;
 
   if (!styleElement.parentNode) {
     document.head.appendChild(styleElement);

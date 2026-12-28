@@ -58,11 +58,14 @@ export interface Renderer extends HTMLElement {
   };
   columnCount?: number;
   open: (book: BookDoc) => Promise<void>;
+  extend: (book: BookDoc) => void;
   setAttribute: (name: string, value: string | number) => void;
   removeAttribute: (name: string) => void;
   // `discrete`: a tap or key, which may turn again once the last turn's page is shown
   next: (distance?: number, options?: { discrete?: boolean }) => Promise<void>;
   prev: (distance?: number, options?: { discrete?: boolean }) => Promise<void>;
+  // Fixed layout: turns a two-page view by one page
+  turnOnePage?: (forward: boolean) => Promise<void>;
   nextSection?: () => Promise<void>;
   prevSection?: () => Promise<void>;
   render?: () => Promise<void>;
@@ -127,6 +130,8 @@ export type StepKind = 'search' | 'booknotes' | 'slider' | 'xray';
 
 export interface FoliateView extends HTMLElement {
   open: (book: BookDoc) => Promise<void>;
+  // Takes in the sections the open book got after its last one.
+  extend: () => Promise<void>;
   close: () => void;
   init: (options: { lastLocation: string }) => void;
   // `focus` moves focus to the destination: only for a navigation the user
