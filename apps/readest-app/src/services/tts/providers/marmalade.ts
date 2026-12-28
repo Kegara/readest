@@ -263,6 +263,13 @@ export class MarmaladeSpeechProvider implements SpeechProvider {
     try {
       await done;
       if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      // The engine may have failed before any chunk arrived (oversized chunk,
+      // cancellation, engine error). With no pieces there is nothing to play:
+      // reject so the caller can skip the sentence instead of decoding an
+      // empty WAV that decodeAudioData will refuse.
+      if (run.pieces.length === 0) {
+        throw new Error('synthesis produced no audio');
+      }
       // The WAV is assembled from the pieces this run collected; each caller
       // gets its OWN copy (decodeAudioData detaches its input).
       let total = 0;
